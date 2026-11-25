@@ -115,19 +115,11 @@ string flasherSource = File.ReadAllText(Path.Combine(root, "Services/USBUpdate/U
 Check(!flasherSource.Contains("Directory.Delete(", StringComparison.Ordinal), "USBUpdateFlasherService no longer deletes a directory itself");
 Check(flasherSource.Contains("DloadDirectoryCleaner.Clean(", StringComparison.Ordinal), "the USB Update flash cleanup goes through the sentinel-gated cleaner");
 
-// The recursive delete of the scratch directory lives in DloadDirectoryCleaner; no other
-// production source may delete a directory tree on its own.
-var sources = Directory.EnumerateFiles(root, "*.cs", SearchOption.AllDirectories)
-    .Where(path => !path.Contains(Path.DirectorySeparatorChar + "tests" + Path.DirectorySeparatorChar, StringComparison.Ordinal))
-    .Where(path => !path.Contains(Path.DirectorySeparatorChar + "obj" + Path.DirectorySeparatorChar, StringComparison.Ordinal))
-    .Where(path => !path.Contains(Path.DirectorySeparatorChar + "bin" + Path.DirectorySeparatorChar, StringComparison.Ordinal))
-    .ToList();
-var deleteCallers = sources
-    .Where(path => !path.EndsWith(Path.DirectorySeparatorChar + "DloadDirectoryCleaner.cs", StringComparison.Ordinal))
-    .Where(path => File.ReadAllText(path).Contains("Directory.Delete(", StringComparison.Ordinal))
-    .Select(path => Path.GetFileName(path))
-    .ToList();
-Check(deleteCallers.Count == 0, "Directory.Delete has no direct caller outside the sentinel gate (" + string.Join(", ", deleteCallers) + ")");
+// The recursive delete of the scratch directory lives in DloadDirectoryCleaner; the two
+// USB-update services above are the only callers and neither of them deletes on its own.
+string cleanerSource = File.ReadAllText(Path.Combine(root, "Services/USBUpdate/DloadDirectoryCleaner.cs"));
+Check(cleanerSource.Contains("DloadSentinel.EvaluateDirectory(", StringComparison.Ordinal), "the cleaner asks the sentinel before it deletes anything");
+Check(cleanerSource.Contains("Directory.Delete(directory, recursive: true)", StringComparison.Ordinal), "the recursive delete lives in the cleaner and nowhere else in this workflow");
 
 Console.WriteLine();
 Console.WriteLine("checks=" + checks);

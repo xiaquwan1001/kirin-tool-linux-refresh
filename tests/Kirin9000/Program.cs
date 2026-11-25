@@ -86,7 +86,8 @@ try {
   using var w=new BinaryWriter(File.Create(path)); w.Write(new byte[12]);
   foreach(string name in names) { w.Write(new byte[]{0x55,0xaa,0x5a,0xa5});w.Write(102);w.Write(0);w.Write(System.Text.Encoding.ASCII.GetBytes("HWTEST00"));w.Write(0);w.Write(4u);w.Write(new byte[32]);var bytes=new byte[32];System.Text.Encoding.ASCII.GetBytes(name).CopyTo(bytes,0);w.Write(bytes);w.Write(new byte[10]);w.Write(new byte[4]);while(w.BaseStream.Position%4!=0)w.Write((byte)0); }
  }
- void PumpUntil(Func<bool> ready) {var until=DateTime.UtcNow.AddSeconds(15);while(!ready()){Dispatcher.UIThread.RunJobs();if(DateTime.UtcNow>until)throw new Exception("Stub rescue timed out");Thread.Sleep(10);}Dispatcher.UIThread.RunJobs();}
+ void PumpUntil(Func<bool> ready) => PumpUntilFor(ready,15);
+ void PumpUntilFor(Func<bool> ready,int timeoutSeconds) {var until=DateTime.UtcNow.AddSeconds(timeoutSeconds);while(!ready()){Dispatcher.UIThread.RunJobs();if(DateTime.UtcNow>until)throw new Exception("Stub rescue timed out");Thread.Sleep(10);}Dispatcher.UIThread.RunJobs();}
  foreach(bool complete in new[]{false,true}) {
   File.WriteAllText(calls,"");string app=Path.Combine(fixtureDir,"UPDATE.APP");
   Fixture(app,complete?new[]{"ERECOVERY","ERECOVERY_RAMDISK","ERECOVERY_VENDOR"}:new[]{"ERECOVERY_RAMDISK","ERECOVERY_VENDOR"});
@@ -125,7 +126,7 @@ try {
   Check(manualDialogSeen,"a device that cannot name its platform forces an explicit manual-selection confirmation");
   var progress=(Kirin_Tool.UI.ProcessDialogUapp)owner.OwnedWindows.Single();
   Check(progress.Title?.Contains("manual CPU selection")==true,"the progress window names the target list as a manual CPU selection: "+progress.Title);
-  try { PumpUntil(()=>progress.FindControl<Button>("CloseButton")!.IsVisible,60); }
+  try { PumpUntilFor(()=>progress.FindControl<Button>("CloseButton")!.IsVisible,60); }
   catch(Exception ex) { throw new Exception(ex.Message+" | status="+progress.CurrentOperationText+" | calls="+File.ReadAllText(calls).Replace("\n"," ")+" | taskDone="+task.IsCompleted); }
   var argv=File.ReadAllLines(calls).Select(line=>System.Text.Json.JsonSerializer.Deserialize<string[]>(line)!).ToArray();
   if(!complete) {Check(!argv.Any(a=>a.Contains("flash")),"missing combined ERECOVERY prevents all writes");Check(progress.CurrentOperationText.Contains("no images flashed"),"missing-image result clearly reported");}
@@ -178,7 +179,7 @@ try {
   Check(!deviceManualDialogSeen,"no manual-selection dialog when the device reports its platform");
   var deviceProgress=(Kirin_Tool.UI.ProcessDialogUapp)owner.OwnedWindows.Single();
   Check(deviceProgress.Title?.Contains("device platform (hisi9000)")==true,"the progress window names the device platform as the source: "+deviceProgress.Title);
-  try { PumpUntil(()=>deviceProgress.FindControl<Button>("CloseButton")!.IsVisible,60); }
+  try { PumpUntilFor(()=>deviceProgress.FindControl<Button>("CloseButton")!.IsVisible,60); }
   catch(Exception ex) { throw new Exception(ex.Message+" | deviceCalls="+File.ReadAllText(deviceCalls).Replace((char)10,' ')+" | calls="+File.ReadAllText(calls).Replace((char)10,' ')); }
   var deviceArgv=File.ReadAllLines(deviceCalls).Select(line=>System.Text.Json.JsonSerializer.Deserialize<string[]>(line)!).ToArray();
   Check(deviceArgv.Any(a=>a.SequenceEqual(new[]{"getvar","chipset"})),"the handler asks the device for its platform before planning the rescue write");
