@@ -1,15 +1,15 @@
 {
   "Utils/SuperMerger.cs": {
-    "reference": "45440d47296ef4c250fc03730259dbeebb245ebc",
-    "sha256": "96eb33c436ee987640a27bd0e49d5fd83a9b76798263baafbd9920eb8837fa2f"
+    "reference": "45440d47296ef4c250fc03730259dbeebb245ebc + M2: sparse TotalBlocks is compared with the blocks the chunks describe (fail-closed); merge bytes for a valid input are unchanged.",
+    "sha256": "4ae9bdc5733d2b68627916ca431984a70cc1761512f1cefa4188fe9c66cf5168"
   },
   "Services/USBUpdate/XloaderPatcher.cs": {
     "reference": "45440d47296ef4c250fc03730259dbeebb245ebc",
     "sha256": "17da39cb6a3bfe2abf3ec422dc95c8c6e68b02d325354c48f4ae6d8750636415"
   },
   "Services/OemInfoEditor.cs": {
-    "reference": "45440d47296ef4c250fc03730259dbeebb245ebc",
-    "sha256": "63cb0cc92e13914a66ab9140d7b419ee92b9b75dda38f9244292ebd3eaaefe6d"
+    "reference": "45440d47296ef4c250fc03730259dbeebb245ebc + D-11: EditEntriesDetailed returns how many model/region entries were rewritten (EditEntries keeps its signature and bytes).",
+    "sha256": "6f95d2c6ed2e792c28258a209e2fa4a6d4ef7d08cee5313da166062e4a48a902"
   },
   "Security/CryptoUtil.cs": {
     "reference": "45440d47296ef4c250fc03730259dbeebb245ebc",
@@ -20,8 +20,8 @@
     "sha256": "768f0c3ec23df7754011f9f9b538c538200ac6865ae4c9e62f3c9de451f92c28"
   },
   "Services/USBUpdate/SoftwareTestpointService.cs": {
-    "reference": "45440d47296ef4c250fc03730259dbeebb245ebc + v2.4.8 reviewed diagnostics-only service logging and error preservation; wire commands, timing, retries and firmware patching unchanged",
-    "sha256": "bdf035d14b46f04d6f95ba655c730ea4ab61beb1f52604d300928c42ac09631f"
+    "reference": "45440d47296ef4c250fc03730259dbeebb245ebc + v2.4.8 reviewed diagnostics-only service logging and error preservation; wire commands, timing, retries and firmware patching unchanged + D-14: the scratch-directory delete is sentinel-gated; wire commands, timing and retries unchanged.",
+    "sha256": "02c342f68fac14060148311340f08c1f940d19ac30b6e2e2f2c490ced4beca8e"
   },
   "Services/VcomFlasher.cs": {
     "reference": "8b8a2b46cd6b1cf455cb277ac55a42fc942eeb9b + verified Linux option COM1 port-open DTR/RTS adaptation; packet protocol unchanged + candidate modal prompt ownership and Linux tty reopen after instructed cable replug",
@@ -36,12 +36,12 @@
     "sha256": "9d6eedfef8d8b3fc973328f1c813123492afe55de7f07a3e0be660f112d6294b"
   },
   "Services/USBUpdate/USBUpdateApp.cs": {
-    "reference": "8b8a2b46cd6b1cf455cb277ac55a42fc942eeb9b",
-    "sha256": "a591aaa27091f76e125a95e61c0ecc69f9e7a29759bb0705a05e06ecd702540e"
+    "reference": "8b8a2b46cd6b1cf455cb277ac55a42fc942eeb9b + S1: partition names from the package header go through the shared PartitionNames whitelist; image/header/unlockcode are created CreateNew + 0600; extraction of a well-formed package is byte-for-byte unchanged.",
+    "sha256": "3ce23cc20e874d72b145c16b89d298e7a90748ed859457643cd0c705430fadd8"
   },
   "MainWindow.axaml.cs": {
-    "reference": "8b8a2b46cd6b1cf455cb277ac55a42fc942eeb9b + reviewed OEMInfo Avalonia null-text compatibility fix + candidate modal prompt ownership and Linux tty reopen after instructed cable replug + candidate5 read-only query error reporting + candidate6 offline extractor navigation and cancellation on window close + candidate6 r3 navigation uses stable page Tags alongside icons (no device handlers changed) + portable AppImage read-only udev notice on Opened/Activated; device handlers unchanged + v2.4.3 reviewed Kirin9000 operation gates, experimental rescue image mapping/preflight, OEM version format parsing and flash failure details + v2.4.8 reviewed diagnostics-only service logging and error preservation; wire commands, timing, retries and firmware patching unchanged",
-    "sha256": "69ac889bef02d1b9e4781e0c3a01880614359d670c6395999b072d48b3e552ab"
+    "reference": "8b8a2b46cd6b1cf455cb277ac55a42fc942eeb9b + reviewed OEMInfo Avalonia null-text compatibility fix + candidate modal prompt ownership and Linux tty reopen after instructed cable replug + candidate5 read-only query error reporting + candidate6 offline extractor navigation and cancellation on window close + candidate6 r3 navigation uses stable page Tags alongside icons (no device handlers changed) + portable AppImage read-only udev notice on Opened/Activated; device handlers unchanged + v2.4.3 reviewed Kirin9000 operation gates, experimental rescue image mapping/preflight, OEM version format parsing and flash failure details + v2.4.8 reviewed diagnostics-only service logging and error preservation; wire commands, timing, retries and firmware patching unchanged + D-14: the USB-update scratch directory is a private temp directory instead of the cwd-relative 'dload'; + D-15: the rescue target list follows getvar chipset (manual selection must be confirmed); + D-05: a skipped partition is no longer counted as a success.",
+    "sha256": "5e38f0a788a011de8eec46d585e59cbba5b2a155cbfaadfccedc57224a73da65"
   },
   "UI/ProcessDialogUapp.axaml.cs": {
     "reference": "8b8a2b46cd6b1cf455cb277ac55a42fc942eeb9b + reviewed Avalonia collection-binding initialization and completion-message fixes + candidate6 r2 additive offline extraction configuration/progress/finalization; legacy flashing methods unchanged",
