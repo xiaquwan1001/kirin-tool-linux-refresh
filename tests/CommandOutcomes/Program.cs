@@ -243,5 +243,40 @@ void Check(bool ok, string name) { if (!ok) throw new Exception("FAIL " + name);
         "sysfs attribute reads return an outcome");
 }
 
+
+// ------------------------------------------------------- 6. loader reply classifier (PR #6 fallout)
+// Real fastboot writes OKAY/FAILED to stderr (fastboot-src/src/engine.c:126,261) and prefixes
+// flash/erase lines with the action, so a success token is line-FINAL, not line-leading.
+{
+    var v = (string? stdout, string? stderr) => CommandOutput.Classify(stdout, stderr);
+
+    Check(v("OKAY [  0.005s]", null) == CommandOutputVerdict.Succeeded,
+        "line-leading OKAY on stdout still succeeds");
+    Check(v(null, "OKAY [  0.005s]") == CommandOutputVerdict.Succeeded,
+        "OKAY on stderr succeeds (real fastboot prints it there)");
+    Check(v(null, "Writing 'oeminfo'   OKAY [  0.020s]") == CommandOutputVerdict.Succeeded,
+        "flash reply with the action prefix and a line-final OKAY succeeds");
+    Check(v("Erasing 'frp'                                      OKAY [  0.005s]", null)
+          == CommandOutputVerdict.Succeeded,
+        "erase reply with the action prefix succeeds (StartsWith(\"OKAY\") used to miss it)");
+    Check(v(null, "Sending 'boot' (1024 KB)   OKAY [  0.100s]") == CommandOutputVerdict.Succeeded,
+        "sending reply succeeds");
+    Check(v(null, "FAILED (remote: 'Command not allowed')") == CommandOutputVerdict.Failed,
+        "failure token on stderr fails");
+    Check(v("Erasing 'frp'   OKAY [  0.005s]", "FAILED (remote: 'erase not allowed')")
+          == CommandOutputVerdict.Failed,
+        "failure wins over an earlier OKAY");
+    Check(v(null, "< waiting for any device >") == CommandOutputVerdict.Unknown,
+        "preamble on stderr is not a verdict");
+    Check(v(null, "fastboot: error: Command failed") == CommandOutputVerdict.Failed,
+        "the standard fastboot error line fails");
+    Check(v("OKAYISH is not a token", null) == CommandOutputVerdict.Unknown,
+        "a longer word that merely starts with OKAY is not a success");
+    Check(v("(bootloader) product: ELS-AN00", null) == CommandOutputVerdict.Unknown,
+        "a loader variable read is not a success on its own");
+    Check(v(null, "SUCCESS") == CommandOutputVerdict.Succeeded,
+        "SUCCESS token is accepted too");
+}
+
 Console.WriteLine("PASS " + checks + " checks");
 return 0;

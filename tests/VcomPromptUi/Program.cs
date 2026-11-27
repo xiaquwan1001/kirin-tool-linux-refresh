@@ -92,10 +92,12 @@ foreach(var (output,expected) in new[]{
 Console.WriteLine("PASS USB Update mode entry classified (Unknown is not reported as success)");
 
 // ---- D-10 (2026-11-17): the same rules pulled out of the GUI as a pure helper, so the two
-// things a GUI screenshot cannot show are checkable here: token anchoring and stdout-only success.
+// things a GUI screenshot cannot show are checkable here: token anchoring and line-final success
 foreach(var (stdout,stderr,expected) in new (string,string,Kirin_Tool.Services.Verdict.CommandOutputVerdict)[]{
  ("OKAY [  0.005s]\nFinished. Total time: 0.006s","",Kirin_Tool.Services.Verdict.CommandOutputVerdict.Succeeded),
- ("","OKAY [  0.001s]",Kirin_Tool.Services.Verdict.CommandOutputVerdict.Unknown),
+ // 2026-11-27: real fastboot writes OKAY to stderr (fastboot-src/src/engine.c:126,261), so a
+ // line-final OKAY on stderr IS a success; failure-wins still blocks the banner+FAILED shape.
+ ("","OKAY [  0.001s]",Kirin_Tool.Services.Verdict.CommandOutputVerdict.Succeeded),
  ("(bootloader) support: yes\n",",",Kirin_Tool.Services.Verdict.CommandOutputVerdict.Unknown),
  ("(bootloader) dump: not support\n","",Kirin_Tool.Services.Verdict.CommandOutputVerdict.Failed),
  ("(bootloader) product: els-an00","fastboot: error: Command failed",Kirin_Tool.Services.Verdict.CommandOutputVerdict.Failed),
@@ -106,7 +108,7 @@ foreach(var (stdout,stderr,expected) in new (string,string,Kirin_Tool.Services.V
  var actual=Kirin_Tool.Services.Verdict.CommandOutput.Classify(stdout,stderr);
  if(actual!=expected)throw new Exception($"CommandOutput.Classify(stdout='{stdout}', stderr='{stderr}') = {actual}, expected {expected}");
 }
-Console.WriteLine("PASS D-10 command output classifier: failure from either stream, OKAY/SUCCESS only from stdout lines");
+Console.WriteLine("PASS D-10 command output classifier: failure from either stream, OKAY/SUCCESS line-final on either stream");
 
 // ---- D-09 (2026-11-17): a dump is only a success when it is not truncated.
 foreach(var (bytes,declared,output,ok,verdict) in new (long,long?,string,bool,string)[]{

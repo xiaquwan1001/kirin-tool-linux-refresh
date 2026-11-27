@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+
 namespace Kirin_Tool.Services.Verdict;
 
 /// <summary>What one loader reply actually said. Unknown is the default, never a success.</summary>
@@ -18,8 +20,10 @@ public enum CommandOutputVerdict
 ///
 ///  * failure tokens are looked for in <b>both</b> streams, anchored at line start or as an
 ///    explicit phrase, and failure always wins;
-///  * success tokens are only honoured in <b>stdout</b>, as a line-leading token
-///    (<c>OKAY [  0.005s]</c>, <c>SUCCESS</c>);
+///  * success tokens are honoured in <b>either</b> stream and are matched at the <b>end</b> of a
+///    line, because real <c>fastboot</c> writes them to <b>stderr</b> and prefixes flash/erase
+///    lines with the action (<c>Writing 'oeminfo'   OKAY [  0.020s]</c>,
+///    <c>Erasing 'frp'   OKAY [  0.005s]</c>) — see <c>fastboot-src/src/engine.c:126,261</c>;
 ///  * anything else is <see cref="CommandOutputVerdict.Unknown"/>.
 ///
 /// The many fastboot lines that are preambles (<c>&lt; waiting for any device &gt;</c> on
@@ -33,7 +37,13 @@ public static class CommandOutput
         "FAILED", "FAIL", "ERROR", "FAILURE", "CANNOT", "NOT ALLOWED", "NOT SUPPORT",
     };
 
-    private static readonly string[] SuccessLinePrefixes = { "OKAY", "SUCCESS" };
+    // Success is a *line-final* token: 'Sending/Erasing/Writing <thing>   OKAY [  0.005s]' is how the
+    // real tool reports, and it is on stderr. Anchoring at line end keeps a preamble (or the word
+    // OKAY inside a longer word) from creating a verdict, while failure-wins still blocks the
+    // 'FAILED (remote: ...) + banner' shape that the old Contains("OKAY") used to swallow.
+    private static readonly Regex SuccessToken = new(
+        @"(?:OKAY(?:\s*\[\s*[\d.]+\s*s\])?|SUCCESS)\s*$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly string[] FailurePhrases =
     {
@@ -48,7 +58,8 @@ public static class CommandOutput
     public static CommandOutputVerdict Classify(string? stdout, string? stderr)
     {
         if (HasFailure(stdout) || HasFailure(stderr)) return CommandOutputVerdict.Failed;
-        if (HasSuccess(stdout)) return CommandOutputVerdict.Succeeded;
+        // real fastboot prints OKAY to stderr (fastboot-src/src/engine.c:126,261) — accept either stream
+        if (HasSuccess(stdout) || HasSuccess(stderr)) return CommandOutputVerdict.Succeeded;
         return CommandOutputVerdict.Unknown;
     }
 
@@ -82,16 +93,12 @@ public static class CommandOutput
         return false;
     }
 
-    /// <summary>True when stdout carries a line-leading success token.</summary>
+    /// <summary>True when the stream carries a line-final success token (either stream is valid).</summary>
     public static bool HasSuccess(string? stream)
     {
         foreach (string line in Lines(stream))
         {
-            string upper = line.ToUpperInvariant();
-            foreach (string prefix in SuccessLinePrefixes)
-            {
-                if (upper.StartsWith(prefix, StringComparison.Ordinal)) return true;
-            }
+            if (SuccessToken.IsMatch(line)) return true;
         }
 
         return false;
