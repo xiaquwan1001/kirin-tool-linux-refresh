@@ -31,7 +31,7 @@ namespace Kirin_Tool.UI
 {
     public partial class FastbootPartitionSelector : Window, INotifyPropertyChanged
     {
-        private ObservableCollection<FastbootPartition> _partitions;
+        private ObservableCollection<FastbootPartition> _partitions = new();
         private bool _updatingSelectAll = false;
         private bool? _selectAllState = false;
         private bool _skipSecurePartitions = true;
@@ -91,7 +91,9 @@ namespace Kirin_Tool.UI
             }
         }
 
-        public List<FastbootPartition> SelectedPartitions { get; private set; }
+        // Assigned only on the confirm path (Ok_Click -> SelectedPartitions = ...); callers
+        // (MainWindow) null-check before use, so `?` matches how the property is consumed.
+        public List<FastbootPartition>? SelectedPartitions { get; private set; }
         public bool DialogResult { get; private set; }
 
         public FastbootPartitionSelector(List<FastbootPartition> partitions)
@@ -111,7 +113,7 @@ namespace Kirin_Tool.UI
             this.Closed += OnDialogClosed;
         }
 
-        private void OnPartitionPropertyChanged(object sender, PropertyChangedEventArgs e)
+        private void OnPartitionPropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
             if (e.PropertyName == nameof(FastbootPartition.IsSelected))
             {
@@ -184,8 +186,9 @@ namespace Kirin_Tool.UI
             {
                 this.Close();
             }
-            catch (Exception ex)
+            catch (Exception)
             {
+                // Closing an already-closed window is not an error worth surfacing.
             }
         }
 
@@ -197,12 +200,13 @@ namespace Kirin_Tool.UI
             {
                 this.Close();
             }
-            catch (Exception ex)
+            catch (Exception)
             {
+                // Closing an already-closed window is not an error worth surfacing.
             }
         }
 
-        private void OnDialogClosed(object sender, EventArgs e)
+        private void OnDialogClosed(object? sender, EventArgs e)
         {
             if (Partitions != null)
             {
@@ -215,10 +219,21 @@ namespace Kirin_Tool.UI
             this.Closed -= OnDialogClosed;
         }
 
-        public event PropertyChangedEventHandler PropertyChanged;
+        // CLR (non-AvaloniaProperty) properties notify through INotifyPropertyChanged. AvaloniaObject already
+        // declares a typed PropertyChanged (AvaloniaPropertyChangedEventArgs) and implements INPC explicitly,
+        // so this is the interface implementation again - not a public event shadowing the base one. Bindings
+        // resolve it through the interface; `x.PropertyChanged` keeps meaning Avalonia's typed event.
+        private PropertyChangedEventHandler? _inpcPropertyChanged;
+
+        event PropertyChangedEventHandler? INotifyPropertyChanged.PropertyChanged
+        {
+            add => _inpcPropertyChanged += value;
+            remove => _inpcPropertyChanged -= value;
+        }
+
         protected virtual void OnPropertyChanged(string propertyName)
         {
-            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+            _inpcPropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
         }
     }
 }

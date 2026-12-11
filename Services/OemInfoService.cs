@@ -22,17 +22,22 @@ using System;
 using System.IO;
 using System.Threading.Tasks;
 using Kirin_Tool.Models;
+using Kirin_Tool.Services.Diagnostics;
+using Kirin_Tool.Utils;
 
 namespace Kirin_Tool.Services
 {
     public class OemInfoService
     {
         private readonly FastbootClient _fastbootClient;
-        private readonly string _tempOemInfoPath = Path.Combine(Path.GetTempPath(), "temp_oeminfo.img");
+        private readonly string _tempOemInfoPath;
 
         public OemInfoService(FastbootClient fastbootClient)
         {
             _fastbootClient = fastbootClient;
+            // Per-instance temp path so concurrent service instances never
+            // clobber or delete each other's pulled OEMInfo image.
+            _tempOemInfoPath = Path.Combine(Path.GetTempPath(), $"temp_oeminfo_{Guid.NewGuid():N}.img");
         }
 
         public async Task<OemInfoConversionResult> ConvertOemInfo(
@@ -40,9 +45,22 @@ namespace Kirin_Tool.Services
             string inputFilePath,
             string model,
             string vendorCountry,
-            IProgress<string> progress = null)
+            IProgress<string>? progress = null)
         {
             var result = new OemInfoConversionResult();
+
+            // One op for the conversion (docs/op-scope-map.md row 11); the device pull is its
+            // own oeminfo.read op, so "what came off the device" and "what was rewritten" are
+            // separate evidence.
+            using var op = OpLog.Begin(OpNames.OemInfoConvert, new[]
+            {
+                pullFromDevice ? "source=device" : "source=file",
+                pullFromDevice ? "(device oeminfo)" : (inputFilePath ?? "(none)"),
+                "model=" + (model ?? "(none)"),
+                "region=" + (vendorCountry ?? "(none)"),
+            }, "OEMINFO model/region conversion");
+            op.Step("redline: oeminfo is a device-keyed partition; the converted image still needs an explicit "
+                + "redline acknowledgement before it is written back");
 
             try
             {
@@ -50,47 +68,105 @@ namespace Kirin_Tool.Services
                 if (pullFromDevice)
                 {
                     progress?.Report("Pulling OEMInfo from device...");
-                    CleanupTempFiles();
-                    var pullResult = await _fastbootClient.PullOemInfo(_tempOemInfoPath);
-                    if (!pullResult.IsSuccess || !File.Exists(_tempOemInfoPath) || new FileInfo(_tempOemInfoPath).Length == 0)
+                    ProcessResult pullResult;
+                    using (var read = OpLog.Begin(OpNames.OemInfoRead, new[] { "oeminfo", _tempOemInfoPath },
+                        "dump oeminfo from the device"))
                     {
-                        result.ErrorMessage = "Failed to pull OEMInfo from device. Make sure device is connected in fastboot mode.";
-                        return result;
+                        read.Step("pull target: oeminfo -> " + _tempOemInfoPath);
+                        pullResult = await _fastbootClient.PullOemInfo(_tempOemInfoPath);
+                        // Device identity fields: keep the pulled image 0600 while it exists
+                        // (audit 2026-11-15 round3 §4.2).
+                        if (File.Exists(_tempOemInfoPath)) PrivateWorkDirectory.RestrictFile(_tempOemInfoPath);
+                        long pulledSize = OpLog.SizeOrUnknown(_tempOemInfoPath);
+                        read.Step(OpLog.ResultStep("dump oeminfo", pullResult, pullResult.IsSuccess)
+                            + " file=" + OpLog.FileStep(_tempOemInfoPath));
+                        if (!pullResult.IsSuccess || !File.Exists(_tempOemInfoPath))
+                        {
+                            read.Result(false, pullResult.ExitCode, null, pullResult.Output, null,
+                                pullResult.IsSuccess ? "file-missing" : OpLog.ExitVerdict(pullResult),
+                                "the loader did not hand back an oeminfo image");
+                            result.ErrorMessage = "Failed to pull OEMInfo from device. Make sure device is connected in fastboot mode.";
+                            op.Result(false, pullResult.ExitCode, null, pullResult.Output, null,
+                                pullResult.IsSuccess ? "file-missing" : OpLog.ExitVerdict(pullResult),
+                                "no device image to convert; the input file path was not consulted");
+                            return result;
+                        }
+                        read.Result(true, pullResult.ExitCode, null, pullResult.Output, null, "file-written",
+                            "pulled " + pulledSize + " byte(s)");
                     }
                     sourceFilePath = _tempOemInfoPath;
                     result.PulledFromDevice = true;
+                    op.Step(OpLog.OkPrefix + "pulled oeminfo: " + OpLog.FileStep(sourceFilePath));
                 }
                 else
                 {
                     if (string.IsNullOrEmpty(inputFilePath) || !File.Exists(inputFilePath))
                     {
+                        op.Result(false, null, null, null, null, "arg-validation",
+                            "input OEMINFO file does not exist: " + (inputFilePath ?? "(none)") + "; nothing was read or written");
                         result.ErrorMessage = "Input OEMInfo file does not exist.";
                         return result;
                     }
                     sourceFilePath = inputFilePath;
+                    op.Step("input: " + OpLog.FileStep(sourceFilePath));
                 }
 
                 progress?.Report("Converting OEMInfo...");
                 var originalData = await File.ReadAllBytesAsync(sourceFilePath);
+                op.Step(OpLog.OkPrefix + "read " + originalData.Length + " byte(s) from " + sourceFilePath);
                 var editor = new OemInfoEditor(originalData);
-                var modifiedData = editor.EditEntries(model, vendorCountry);
+                // model/regionVendor are caller-validated (CLI: arg validation; GUI: non-empty field
+                // gate). null-forgiving preserves the existing behaviour (a null would NRE inside
+                // UpdateEntry and be reported by the catch) without widening the editor contract.
+                var edit = editor.EditEntriesDetailed(model!, vendorCountry!);
+                var modifiedData = edit.Data;
+                op.Step(OpLog.OkPrefix + "converted: " + originalData.Length + " -> " + modifiedData.Length
+                    + " byte(s), model=" + (model ?? "(none)") + ", region=" + (vendorCountry ?? "(none)")
+                    + ", entries rewritten: model=" + edit.ModelEntriesRewritten
+                    + " region=" + edit.RegionEntriesRewritten);
+
+                // D-11 / audit F05: zero matched entries used to be a "success" whose output was
+                // byte-identical to its input; that image would be flashed back unchanged while
+                // the UI said the model/region had been converted.
+                if (!edit.AnyRewritten)
+                {
+                    result.ErrorMessage =
+                        "OEMInfo conversion matched 0 entries for version " + editor.DetectedVersion +
+                        "; the image was not modified (nothing to rewrite for model/region).";
+                    op.Result(false, null, null, null, result.ErrorMessage, "conversion:no-entry-rewritten",
+                        "the converted image is identical to the input; reported as a failure instead of a silent success");
+                    progress?.Report("Conversion failed: no matching OEMINFO entry was found!");
+                    return result;
+                }
 
                 result.ConvertedData = modifiedData;
                 result.IsSuccess = true;
                 progress?.Report("Conversion completed successfully!");
 
+                op.Result(true, null, null, null, null, "conversion:success",
+                    "entries rewritten in memory; no device write happened in this op");
                 return result;
             }
             catch (Exception ex)
             {
+                // Unsupported version / undetectable magic are declared outcomes, not surprises.
+                string verdict = ex is NotSupportedException ? "conversion:unsupported"
+                    : ex is InvalidDataException ? "conversion:refused"
+                    : OpLog.ExceptionVerdict(ex);
+                op.Step(OpLog.FailedPrefix + "conversion: " + verdict + ": " + ex.Message);
+                op.Result(false, null, null, null, ex.Message, verdict, "no converted image was produced");
                 result.ErrorMessage = $"Error during conversion: {ex.Message}";
                 return result;
             }
-        }
-
-        public async Task<ProcessResult> FlashConvertedOemInfo(string filePath)
-        {
-            return await _fastbootClient.FlashOemInfo(filePath);
+            finally
+            {
+                // The pulled temp image is fully consumed once conversion ran
+                // (or failed); clean it up on every path.
+                if (pullFromDevice)
+                {
+                    CleanupTempFiles();
+                }
+            }
         }
 
         public void CleanupTempFiles()

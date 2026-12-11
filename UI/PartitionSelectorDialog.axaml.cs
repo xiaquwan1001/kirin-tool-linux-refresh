@@ -30,8 +30,8 @@ namespace Kirin_Tool.UI
 {
     public partial class PartitionSelectorDialog : Window, INotifyPropertyChanged
     {
-        private ObservableCollection<PartitionInfo> _partitions;
-        private string _statusText;
+        private ObservableCollection<PartitionInfo> _partitions = new();
+        private string _statusText = string.Empty;
         private bool _updatingSelectAll = false;
         private bool? _selectAllState = false;
 
@@ -75,7 +75,8 @@ namespace Kirin_Tool.UI
             }
         }
 
-        public List<PartitionInfo> SelectedPartitions { get; private set; }
+        // Assigned only on the confirm path; MainWindow null-checks (line 905) before use.
+        public List<PartitionInfo>? SelectedPartitions { get; private set; }
         public bool DialogResult { get; private set; }
 
         public PartitionSelectorDialog(List<PartitionInfo> partitions)
@@ -96,7 +97,7 @@ namespace Kirin_Tool.UI
             this.Closed += OnDialogClosed;
         }
 
-        private void OnPartitionPropertyChanged(object sender, PropertyChangedEventArgs e)
+        private void OnPartitionPropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
             if (e.PropertyName == nameof(PartitionInfo.IsSelected))
             {
@@ -204,7 +205,7 @@ namespace Kirin_Tool.UI
             SelectedPartitions = Partitions?.Where(p => p.IsSelected).ToList() ?? new List<PartitionInfo>();
         }
 
-        private void OnDialogClosed(object sender, EventArgs args)
+        private void OnDialogClosed(object? sender, EventArgs args)
         {
             if (Partitions != null)
             {
@@ -217,10 +218,21 @@ namespace Kirin_Tool.UI
             this.Closed -= OnDialogClosed;
         }
 
-        public event PropertyChangedEventHandler PropertyChanged;
+        // CLR (non-AvaloniaProperty) properties notify through INotifyPropertyChanged. AvaloniaObject already
+        // declares a typed PropertyChanged (AvaloniaPropertyChangedEventArgs) and implements INPC explicitly,
+        // so this is the interface implementation again - not a public event shadowing the base one. Bindings
+        // resolve it through the interface; `x.PropertyChanged` keeps meaning Avalonia's typed event.
+        private PropertyChangedEventHandler? _inpcPropertyChanged;
+
+        event PropertyChangedEventHandler? INotifyPropertyChanged.PropertyChanged
+        {
+            add => _inpcPropertyChanged += value;
+            remove => _inpcPropertyChanged -= value;
+        }
+
         protected virtual void OnPropertyChanged(string propertyName)
         {
-            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+            _inpcPropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
         }
     }
 }

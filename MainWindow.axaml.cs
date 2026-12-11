@@ -20,7 +20,11 @@
 
 using Kirin_Tool.Models;
 using Kirin_Tool.Services;
+using Kirin_Tool.Services.Approval;
+using Kirin_Tool.Services.Diagnostics;
 using Kirin_Tool.Services.USBUpdate;
+using Kirin_Tool.Services.WriteOperations;
+using Kirin_Tool.Services.Verdict;
 using Kirin_Tool.UI;
 using Kirin_Tool.Utils;
 
@@ -30,6 +34,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using Avalonia.Controls;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using System.Diagnostics;
 using System.IO;
@@ -51,6 +56,11 @@ namespace Kirin_Tool
         private readonly FastbootFlasherService _fastbootFlasherService;
         private readonly USBUpdateFlasherService _usbUpdateFlasherService;
         private readonly SoftwareTestpointService _swTpService;
+        // Approval gate wiring (docs/approval-gate.md): every write handler below asks this gate
+        // before it calls the shared service method, so GUI behaviour matches CLI and MCP.
+        private readonly DeviceWriteOps _deviceWriteOps;
+        private readonly SessionApprovalCache _approvalCache = new();
+        private GuiApprovalServer? _approvalServer;
         private TaskCompletionSource<bool>? _globalInteractionTcs;
 
         public FullOtaFile BasePtableFile { get; set; } = new FullOtaFile { FileType = "BasePtable", DisplayName = "Base PTABLE" };
@@ -146,26 +156,45 @@ namespace Kirin_Tool
             _oemInfoService = new OemInfoService(_fastbootClient);
             _fastbootFlasherService = new FastbootFlasherService(_xmlFastbootClient);
 
-            string dloadDir = ResolveWritableDloadDirectory();
+            // D-14 / audit BB-13+BB-16: the scratch directory used to be the cwd-relative literal
+            // "dload", so the workflow recursively deleted whatever folder the user happened to run
+            // the GUI from. It is now the same kind of directory the CLI builds: a fresh random name
+            // under the temp dir, 0700, owned by this process. The recursive delete additionally has
+            // to pass DloadSentinel (see Services/USBUpdate/DloadSentinel.cs).
+            string dloadDirectory = Kirin_Tool.Utils.PrivateWorkDirectory.Create("kirin-tool-dload");
+
             _usbUpdateFlasherService = new USBUpdateFlasherService(
                 msg => ProcessRunner.WriteDiagnostic("USB Update", msg),
-                dloadDir,
-                async (title, message) => await ShowGlobalInteractionPromptAsync($"{title}: {message}", _activeUsbUpdateDialog)
+                dloadDirectory,
+                async (title, message) => await ShowGlobalInteractionPromptAsync($"{title}: {message}")
             );
 
             _swTpService = new SoftwareTestpointService(
                 msg => ProcessRunner.WriteDiagnostic("Software Testpoint", msg),
-                dloadDir,
+                dloadDirectory,
                 _fastbootClient,
                 async (title, message) => await ShowGlobalInteractionPromptAsync($"{title}: {message}")
             );
 
-            Closed += (_, _) => _extractionCancellation?.Cancel();
+            // Resolve _fastbootClient per call: the field is swappable (tests inject a stub binary).
+            _deviceWriteOps = new DeviceWriteOps(() => _fastbootClient, _swTpService);
+            StartApprovalGate();
+
+            Closed += (_, _) => { _extractionCancellation?.Cancel(); _approvalServer?.Dispose(); };
+            // R2: closing the window cancels the operations it started (their CancellationTokenSource)
+            // and kills the process trees they own. Before this, only host-process exit killed a child;
+            // the 2026-11-15 fastboot kept running for four minutes after the GUI was gone.
+            Closing += (_, _) => OperationCancellation.CancelAll();
             Opened += async (_, _) => await RefreshUdevNoticeAsync();
             Activated += async (_, _) => await RefreshUdevNoticeAsync();
             SetupNavigationItemHandlers();
             SetupEventHandlers();
             InitializeFullOta();
+            HookUserSettingsPersistence();
+            // D-23(a): the pre-op backup is a visible, reversible option, restored before the
+            // window can start a write (the default stays "on").
+            HookPreOpBackupOption();
+            RestoreUserSettings();
 
             ShowWelcomePage();
         }
@@ -215,30 +244,6 @@ namespace Kirin_Tool
             UsbUpdateFile.PropertyChanged += FullOtaFile_PropertyChanged;
         }
 
-        private Window? _activeUsbUpdateDialog;
-
-        private static string ResolveWritableDloadDirectory()
-        {
-            string local = Path.GetFullPath("dload");
-            try
-            {
-                string parent = Path.GetDirectoryName(local) ?? Environment.CurrentDirectory;
-                string probe = Path.Combine(parent, $".kirintool_write_probe_{Guid.NewGuid():N}");
-                using (File.Create(probe)) { }
-                File.Delete(probe);
-                return "dload";
-            }
-            catch
-            {
-                string xdgState = Environment.GetEnvironmentVariable("XDG_STATE_HOME");
-                if (string.IsNullOrWhiteSpace(xdgState))
-                {
-                    xdgState = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "state");
-                }
-                return Path.Combine(xdgState, "Kirin-Tool", "dload");
-            }
-        }
-
         private void RefreshAllPartitionSelections()
         {
             var files = new[] { BasePtableFile, BaseUpdateFile, CustPtableFile, CustUpdateFile, PreloadPtableFile, PreloadUpdateFile, SwTpUpdateFile, UsbUpdateFile };
@@ -246,6 +251,9 @@ namespace Kirin_Tool
             {
                 if (file.HasFile && File.Exists(file.FilePath))
                 {
+                    // Upstream 611ab17: a corrupt/unreadable package used to throw out of the
+                    // selection refresh and leave the whole window stale; the partition list is
+                    // now emptied for that one file instead.
                     try
                     {
                         using (var updateApp = new UpdateApp(file.FilePath, IsUsbUpdateSelected))
@@ -310,16 +318,15 @@ namespace Kirin_Tool
                     return;
                 }
 
-                var folderDialog = new OpenFolderDialog
+                var folders = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
                 {
-                    Title = "Select Directory to Save Partitions"
-                };
+                    Title = "Select Directory to Save Partitions",
+                    AllowMultiple = false
+                });
+                if (folders.Count == 0) return;
+                string? saveDirectory = folders[0].TryGetLocalPath();
+                if (string.IsNullOrWhiteSpace(saveDirectory)) return;
 
-                var folderResult = await folderDialog.ShowAsync(this);
-                if (string.IsNullOrWhiteSpace(folderResult))
-                    return;
-
-                var saveDirectory = folderResult;
                 Directory.CreateDirectory(saveDirectory);
 
                 await DumpPartitionsProcess(selectedPartitions, saveDirectory);
@@ -354,21 +361,15 @@ namespace Kirin_Tool
 
             try
             {
-                var openFileDialog = new OpenFileDialog
-                {
-                    Title = "Select Fastboot Configuration XML",
-                    Filters = new List<FileDialogFilter>
-                    {
-                        new FileDialogFilter { Name = "XML files", Extensions = new List<string> { "xml" } },
-                        new FileDialogFilter { Name = "All files", Extensions = new List<string> { "*" } }
-                    }
-                };
+                var selectedFile = await _dialogService.ShowOpenFileDialog(
+                    "Select Fastboot Configuration XML",
+                    new List<string> { "xml", "*" },
+                    "XML files");
 
-                var fileResult = await openFileDialog.ShowAsync(this);
-                if (fileResult == null || fileResult.Length == 0)
+                if (string.IsNullOrWhiteSpace(selectedFile))
                     return;
 
-                var selectedFile = fileResult[0];
+                UserSettings.FastbootConfigXml = selectedFile;
                 var partitions = _fastbootFlasherService.ParseFlashingXml(selectedFile);
 
                 if (partitions.Count == 0)
@@ -408,7 +409,17 @@ namespace Kirin_Tool
                 }
 
                 var skipSecure = partitionSelector.SkipSecurePartitions;
-                await FlashPartitionsProcess(selectedPartitions, skipSecure);
+                bool allowRedline = await ConfirmRedlineWriteAsync(
+                    selectedPartitions
+                        .Where(p => !(skipSecure && IsSecurePartition(p.Name, p.Identifier)))
+                        .SelectMany(p => new[] { p.Name, p.Identifier }),
+                    "Flashing the selected partitions of the flashing XML");
+                if (!allowRedline)
+                {
+                    return;
+                }
+
+                await FlashPartitionsProcess(selectedPartitions, skipSecure, allowRedline);
             }
             catch (Exception ex)
             {
@@ -419,6 +430,9 @@ namespace Kirin_Tool
         private async Task DumpPartitionsProcess(List<FastbootPartition> selectedPartitions, string dumpDirectory)
         {
             using var cancellationTokenSource = new CancellationTokenSource();
+            // R2 (audit 2026-11-15 §4): registered so closing the window cancels this operation and
+            // its fastboot child tree (see OperationCancellation) instead of leaving an orphan.
+            using var operationCancellationRegistration = OperationCancellation.Track(cancellationTokenSource);
 
             var partitionInfos = ConvertToPartitionInfo(selectedPartitions);
 
@@ -445,20 +459,31 @@ namespace Kirin_Tool
 
                 if (dumpResult.IsSuccess)
                 {
-                    Dispatcher.UIThread.InvokeAsync(() =>
+                    _ = Dispatcher.UIThread.InvokeAsync(() =>
                     {
                         progressDialog.OverallStatusText = $"Successfully dumped all {dumpResult.SuccessCount} partitions!";
                         progressDialog.CurrentOperationText = $"Dumping completed successfully.";
                     });
                 }
+                else if (cancellationTokenSource.IsCancellationRequested)
+                {
+                    // R2: a close cancels the dump; the "completed with errors" text would hide that.
+                    // Same rows/status, only the wording distinguishes a cancellation from a failure.
+                    _ = Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        progressDialog.OverallStatusText = $"Cancelled after {dumpResult.SuccessCount}/{dumpResult.TotalCount} partitions";
+                        progressDialog.CurrentOperationText = "Dump operation was cancelled; the fastboot child was stopped.";
+                    });
+                }
                 else
                 {
-                    Dispatcher.UIThread.InvokeAsync(() =>
+                    _ = Dispatcher.UIThread.InvokeAsync(() =>
                     {
                         progressDialog.OverallStatusText = $"Completed with {dumpResult.SuccessCount}/{dumpResult.TotalCount} successful";
                         progressDialog.CurrentOperationText = $"Dumping completed with errors.";
                     });
                 }
+
             }
             catch (OperationCanceledException)
             {
@@ -490,6 +515,7 @@ namespace Kirin_Tool
                     catch (OperationCanceledException) { }
                 }
             }
+
         }
 
         private async Task<(bool IsSuccess, string Message, int SuccessCount, int TotalCount)> DumpPartitionsWithProgress(
@@ -500,7 +526,7 @@ namespace Kirin_Tool
         {
             int successCount = 0;
             int totalCount = selectedPartitions.Count;
-            string lastError = string.Empty;
+            string? lastError = string.Empty;
             var dumpedPartitions = new List<FastbootPartition>();
 
             try
@@ -521,7 +547,7 @@ namespace Kirin_Tool
 
                         progressDialog.UpdateCurrentPartition(partition.Name, "Dumping...", 50);
 
-                        Dispatcher.UIThread.InvokeAsync(() =>
+                        _ = Dispatcher.UIThread.InvokeAsync(() =>
                         {
                             progressDialog.CurrentOperationText = $"Dumping {partition.Name}...";
                         });
@@ -573,12 +599,15 @@ namespace Kirin_Tool
             return (allSuccessful, message, successCount, totalCount);
         }
 
-        private async Task FlashPartitionsProcess(List<FastbootPartition> selectedPartitions, bool skipSecure = false)
+        private async Task FlashPartitionsProcess(List<FastbootPartition> selectedPartitions, bool skipSecure = false, bool allowRedline = false)
         {
 
             var partitionInfos = ConvertToPartitionInfo(selectedPartitions);
 
             using var cancellationTokenSource = new CancellationTokenSource();
+            // R2 (audit 2026-11-15 §4): registered so closing the window cancels this operation and
+            // its fastboot child tree (see OperationCancellation) instead of leaving an orphan.
+            using var operationCancellationRegistration = OperationCancellation.Track(cancellationTokenSource);
             var progressDialog = new ProcessDialogUapp(partitionInfos, cancellationTokenSource);
 
             bool dialogClosed = false;
@@ -595,18 +624,19 @@ namespace Kirin_Tool
 
                 var flashResult = await Task.Run(async () =>
                 {
-                    return await FlashPartitionsWithProgress(selectedPartitions, progressDialog, cancellationTokenSource.Token, skipSecure);
+                    return await FlashPartitionsWithProgress(selectedPartitions, progressDialog, cancellationTokenSource.Token, skipSecure, allowRedline);
                 }, cancellationTokenSource.Token);
 
-                progressDialog.SetOverallComplete(flashResult.IsSuccess, flashResult.Message);
+                CompleteGuiOperation(progressDialog, "gui-xml", OperationConclusionRecord.FromSuccess(flashResult.IsSuccess), flashResult.Message);
+
             }
             catch (OperationCanceledException)
             {
-                progressDialog.SetOverallComplete(false, "Flash operation was cancelled by user");
+                CompleteGuiOperation(progressDialog, "gui-xml", OperationOutcome.Cancelled, "Flash operation was cancelled by user");
             }
             catch (Exception ex)
             {
-                progressDialog.SetOverallComplete(false, $"Flash failed: {ex.Message}");
+                CompleteGuiOperation(progressDialog, "gui-xml", OperationOutcome.Failed, $"Flash failed: {ex.Message}");
             }
             finally
             {
@@ -630,17 +660,27 @@ namespace Kirin_Tool
                     catch (OperationCanceledException) { }
                 }
             }
+
         }
 
         private async Task<(bool IsSuccess, string Message)> FlashPartitionsWithProgress(
         List<FastbootPartition> selectedPartitions,
         ProcessDialogUapp progressDialog,
         CancellationToken cancellationToken,
-        bool skipSecure = false)
+        bool skipSecure = false,
+        bool allowRedline = false)
         {
+            // D-16: shared pre-write battery floor (the same object the CLI and MCP paths ask).
+            if (!await EnsureBatteryAllowsWriteAsync("The XML flash"))
+                return (false, "Refused: battery below " + BatteryGate.MinimumPercent + "%");
+
             int successCount = 0;
+            int skippedCount = 0;
             int totalCount = selectedPartitions.Count;
-            string lastError = string.Empty;
+            string? lastError = string.Empty;
+
+            // Pre-op backup before the first write; best effort, never aborts the flash.
+            await RunPreOpBackupAsync(selectedPartitions.Select(p => p.Name), "gui-xml", progressDialog);
 
             try
             {
@@ -649,11 +689,26 @@ namespace Kirin_Tool
                 {
                     var partition = selectedPartitions[i];
 
-                    if (skipSecure && IsSecurePartition(partition.Name, partition.Identifier))
+                    if (IsSecurePartition(partition.Name, partition.Identifier))
                     {
-                        progressDialog.CompletePartition(partition.Name, true, "Skipped");
-                        successCount++;
-                        continue;
+                        if (skipSecure)
+                        {
+                            // D-05 / audit F03+S17: a skipped partition was never written, so it
+                            // must not enter successCount ("Successfully flashed all N" used to be
+                            // true even when every redline member was skipped).
+                            progressDialog.CompletePartition(partition.Name, true, "Skipped");
+                            skippedCount++;
+                            continue;
+                        }
+
+                        // Defensive second gate: the entry point already asked the user, but a
+                        // redline partition is never written without that explicit opt-in.
+                        if (!allowRedline)
+                        {
+                            progressDialog.CompletePartition(partition.Name, false, "Blocked: redline partition");
+                            lastError = $"Blocked write to redline partition {partition.Name}";
+                            continue;
+                        }
                     }
 
                     try
@@ -662,21 +717,28 @@ namespace Kirin_Tool
 
                         progressDialog.UpdateCurrentPartition(partition.Name, "Flashing...", 50);
 
-                        Dispatcher.UIThread.InvokeAsync(() =>
+                        _ = Dispatcher.UIThread.InvokeAsync(() =>
                         {
                             progressDialog.CurrentOperationText = $"Flashing {partition.Name}...";
                         });
 
-                        var result = await _fastbootFlasherService.FlashPartitionAsync(partition.Identifier, partition.DumpPath);
+                        // Invariant: dump-backed flashing only lists partitions whose dump target
+                        // was picked in the fastboot partition selector, so DumpPath != null here.
+                        var result = await _fastbootFlasherService.FlashPartitionAsync(partition.Identifier, partition.DumpPath!);
 
-                        if (result.IsSuccess)
+                        // Exit code 0 alone is not proof: a write only counts when the
+                        // fastboot client printed OKAY for it.
+                        bool flashConfirmed = result.IsSuccess &&
+                            (result.Message ?? string.Empty).Contains("OKAY", StringComparison.OrdinalIgnoreCase);
+
+                        if (flashConfirmed)
                         {
                             progressDialog.CompletePartition(partition.Name, true);
                             successCount++;
                         }
                         else
                         {
-                            progressDialog.CompletePartition(partition.Name, false, "Flash failed");
+                            progressDialog.CompletePartition(partition.Name, false, FlashFailureDescription(result.Message));
                             lastError = result.Message;
                         }
                     }
@@ -697,12 +759,112 @@ namespace Kirin_Tool
                 return (false, "Flash operation was cancelled by user");
             }
 
-            bool allSuccessful = successCount == totalCount;
-            string message = allSuccessful
-                ? $"Successfully flashed all {totalCount} partitions!"
-                : $"Flash completed with {successCount}/{totalCount} successful.";
+            var tally = Services.Verdict.FlashTally.Describe(successCount, skippedCount, totalCount);
+            return (tally.AllSuccessful, tally.Message);
+        }
 
-            return (allSuccessful, message);
+        /// <summary>
+        /// D-23(a) / audit BB-14: wires the visible pre-op backup option. The checkbox reflects
+        /// <see cref="UserSettings.PreOpBackup"/> (default on); turning it off shows an explicit
+        /// warning, writes the decision into the operation log, and is undone by re-checking it.
+        /// </summary>
+        private void HookPreOpBackupOption()
+        {
+            PreOpBackupCheckBox.IsChecked = PreOpBackupChoice.ShouldRun(UserSettings.PreOpBackup);
+            UpdatePreOpBackupNotice(PreOpBackupCheckBox.IsChecked == true);
+
+            PreOpBackupCheckBox.IsCheckedChanged += (_, _) =>
+            {
+                if (_restoringUserSettings) return;
+                bool enabled = PreOpBackupCheckBox.IsChecked == true;
+                UserSettings.PreOpBackup = enabled;
+                UpdatePreOpBackupNotice(enabled);
+                ProcessRunner.WriteDiagnostic("PreOpBackup", PreOpBackupChoice.DecisionRecord("gui-settings", enabled));
+                OperationConclusionRecord.Record("gui-settings", OperationOutcome.Verified,
+                    PreOpBackupChoice.DecisionRecord("gui-settings", enabled));
+            };
+        }
+
+        /// <summary>Shows or hides the "you turned the backup off" warning next to the checkbox.</summary>
+        private void UpdatePreOpBackupNotice(bool enabled)
+        {
+            PreOpBackupDisabledNotice.IsVisible = !PreOpBackupChoice.ShouldRun(enabled);
+        }
+
+        /// <summary>
+        /// Best-effort pre-op backup (redline members of the write plan + ptable) run
+        /// before every real GUI write path. Dump failures only surface as a progress/
+        /// status line — the write itself is never blocked (strict mode is CLI-only).
+        ///
+        /// D-23(a): the step is now governed by <see cref="PreOpBackupChoice"/>: when the user
+        /// turned the option off it is skipped loudly (progress line + diagnostic + session
+        /// record), never silently. The default is unchanged, so nothing changes for anyone who
+        /// does not touch the checkbox.
+        /// </summary>
+        private async Task<PreOpBackupResult?> RunPreOpBackupAsync(
+            IEnumerable<string> partitionNames, string trigger, ProcessDialogUapp? progressDialog = null)
+        {
+            if (!PreOpBackupChoice.ShouldRun(UserSettings.PreOpBackup))
+            {
+                string notice = PreOpBackupChoice.DisabledNotice(trigger);
+                ProcessRunner.WriteDiagnostic("PreOpBackup", notice);
+                SetProgressDialogOperation(progressDialog, notice);
+                OperationConclusionRecord.Record("gui-pre-op-backup", OperationOutcome.Skipped,
+                    PreOpBackupChoice.DecisionRecord(trigger, enabled: false));
+                return PreOpBackupResult.Skipped;
+            }
+
+            try
+            {
+                SetProgressDialogOperation(progressDialog, "Backing up identity partitions (pre-op backup)...");
+                // 每次按当前字段新建 service：字段 _xmlFastbootClient 在构造时被 service 捕获，
+                // 测试/诊断替换该字段后旧实例仍然指向真实 fastboot 二进制，于是「无设备」的 GUI
+                // 测试会真的去调用 fastboot（2026-11-15 17:41 y700 误伤的成因之一）。
+                var backup = new PreOpBackup(
+                    new FastbootFlasherService(_xmlFastbootClient),
+                    async variable =>
+                    {
+                        try { return await _fastbootClient.GetVarAsync(variable); }
+                        catch { return null; }
+                    });
+                var result = await backup.RunAsync(new PreOpBackupOptions
+                {
+                    Trigger = trigger,
+                    WritePartitions = partitionNames.ToList(),
+                });
+
+                string summary = !result.Attempted
+                    ? $"warning: pre-op backup failed: {result.Error}"
+                    : result.Complete
+                        ? $"Pre-op backup complete ({result.OkCount}/{result.TotalCount}): {result.Directory}"
+                        : $"warning: pre-op backup incomplete ({result.OkCount}/{result.TotalCount}); backup directory: {result.Directory}";
+                SetProgressDialogOperation(progressDialog, summary);
+                return result;
+            }
+            catch (Exception ex)
+            {
+                SetProgressDialogOperation(progressDialog, $"warning: pre-op backup failed: {ex.Message}");
+                return null;
+            }
+        }
+
+        private static void SetProgressDialogOperation(ProcessDialogUapp? dialog, string message)
+        {
+            if (dialog == null) return;
+            Dispatcher.UIThread.InvokeAsync(() => { dialog.CurrentOperationText = message; });
+        }
+
+        /// <summary>
+        /// D-23(b) / audit BB-25 + BB-29: the conclusion of a GUI write is not only the last line
+        /// of a modal window. Every completion goes through here: it shows the message (unchanged
+        /// behaviour) and records the same conclusion in the operation session
+        /// (<see cref="OperationConclusionRecord"/>), so `logs list|show` can answer "what did that
+        /// flash actually conclude" after the window is gone.
+        /// </summary>
+        private void CompleteGuiOperation(ProcessDialogUapp? dialog, string operation, OperationOutcome outcome, string message)
+        {
+            dialog?.SetOverallComplete(OperationConclusionRecord.IsSuccess(outcome), message);
+            OperationConclusionRecord.Record(operation, outcome, message);
         }
 
         public bool ShowFullOtaWarning
@@ -727,8 +889,11 @@ namespace Kirin_Tool
             }
         }
 
-        private async void FullOtaFile_PropertyChanged(object sender, PropertyChangedEventArgs e)
+        private async void FullOtaFile_PropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
+            // Entry-time snapshot: settings restore starts the parse without
+            // letting a bad cached file interrupt startup with a dialog.
+            bool restoringSettings = _restoringUserSettings;
             if (e.PropertyName == nameof(FullOtaFile.FilePath) && sender is FullOtaFile otaFile && !string.IsNullOrEmpty(otaFile.FilePath))
             {
                 try
@@ -745,7 +910,8 @@ namespace Kirin_Tool
                 }
                 catch (Exception ex)
                 {
-                    await ShowMessageBox("Parse Error", $"Failed to parse {otaFile.DisplayName}: {ex.Message}");
+                    if (!restoringSettings)
+                        await ShowMessageBox("Parse Error", $"Failed to parse {otaFile.DisplayName}: {ex.Message}");
                     otaFile.FilePath = null;
                 }
             }
@@ -764,8 +930,7 @@ namespace Kirin_Tool
 
         private void SetupEventHandlers()
         {
-            TogLivePull.Checked += TogLivePull_Toggled;
-            TogLivePull.Unchecked += TogLivePull_Toggled;
+            TogLivePull.IsCheckedChanged += TogLivePull_Toggled;
             CpuComboBox.SelectionChanged += CpuComboBox_SelectionChanged;
 
             
@@ -821,20 +986,14 @@ namespace Kirin_Tool
             if (sender is not Button button || button.Tag is not string fileType)
                 return;
 
-            var openFileDialog = new OpenFileDialog
-            {
-                Title = $"Select {GetFileDisplayName(fileType)} File",
-                Filters = new List<FileDialogFilter>
-                {
-                    new FileDialogFilter { Name = "APP files", Extensions = new List<string> { "APP" } },
-                    new FileDialogFilter { Name = "All files", Extensions = new List<string> { "*" } }
-                }
-            };
+            var selected = await _dialogService.ShowOpenFileDialog(
+                $"Select {GetFileDisplayName(fileType)} File",
+                new List<string> { "APP", "app", "*" },
+                "UPDATE.APP files");
 
-            var fileResult = await openFileDialog.ShowAsync(this);
-            if (fileResult != null && fileResult.Length > 0)
+            if (!string.IsNullOrWhiteSpace(selected))
             {
-                GetOtaFileByType(fileType).FilePath = fileResult[0];
+                GetOtaFileByType(fileType).FilePath = selected;
                 UpdateEditButtonsState();
             }
         }
@@ -861,7 +1020,10 @@ namespace Kirin_Tool
                 if (partitionDialog.DialogResult)
                 {
                     partitionDialog.SetSelectedPartitions();
-                    otaFile.SelectedPartitions = partitionDialog.SelectedPartitions;
+                    if (partitionDialog.SelectedPartitions != null)
+                    {
+                        otaFile.SelectedPartitions = partitionDialog.SelectedPartitions;
+                    }
                 }
             }
             catch (Exception ex)
@@ -934,8 +1096,14 @@ namespace Kirin_Tool
 
         private async Task StartUsbUpdateFlash()
         {
+            // D-16: shared pre-write battery floor (the same object the CLI and MCP paths ask).
+            if (!await EnsureBatteryAllowsWriteAsync("The USB Update flash")) return;
+
             using var cancellationTokenSource = new CancellationTokenSource();
-            var filesData = new List<(string FilePath, string Label, List<string> SelectedPartitions)>();
+            // R2 (audit 2026-11-15 §4): registered so closing the window cancels this operation and
+            // its fastboot child tree (see OperationCancellation) instead of leaving an orphan.
+            using var operationCancellationRegistration = OperationCancellation.Track(cancellationTokenSource);
+            var filesData = new List<(string? FilePath, string Label, List<string> SelectedPartitions)>();
 
             var sourceFiles = new[]
             {
@@ -947,7 +1115,7 @@ namespace Kirin_Tool
                 (PreloadUpdateFile, "Preload UPDATE")
             };
 
-            var allPartitions = new List<(PartitionInfo Partition, string Source)>();
+            var allPartitions = new List<(PartitionInfo Partition, string? Source)>();
 
             foreach (var (file, label) in sourceFiles)
             {
@@ -972,6 +1140,18 @@ namespace Kirin_Tool
                 return;
             }
 
+            // UX pre-confirmation only: this scan sees just the partitions the selected files
+            // announce. The service re-checks the partitions it actually discovers after
+            // unpacking and stays the final gate, so the flag is only set when the user
+            // confirmed THIS operation for the names known up front.
+            bool allowRedline = false;
+            var redlinePreScan = FlashPolicy.RedlineHits(allPartitions.Select(p => p.Partition.Name));
+            if (redlinePreScan.Count > 0)
+            {
+                allowRedline = await ConfirmRedlineWriteAsync(redlinePreScan, "The USB Update flash");
+                if (!allowRedline) return;
+            }
+
             var flashDialog = new ProcessDialogUapp(allPartitions, cancellationTokenSource);
             flashDialog.IsUsbUpdateMode = true;
             flashDialog.Title = "USB Update Flash Progress";
@@ -982,7 +1162,6 @@ namespace Kirin_Tool
                 try { cancellationTokenSource.Cancel(); } catch (ObjectDisposedException) { }
             };
 
-            _activeUsbUpdateDialog = flashDialog;
             var flashDialogTask = _dialogService.ShowDialog(flashDialog);
 
             try
@@ -1011,6 +1190,31 @@ namespace Kirin_Tool
                         var partitionItems = partitions.Select(p => (new PartitionInfo { Name = p.PartitionName }, p.SourceLabel)).ToList();
                         flashDialog.ReplacePartitions(partitionItems);
                     });
+
+                    // F2 redline diff: partitions that only become visible after unpacking
+                    // were never covered by the pre-scan confirmation. Ask once more for
+                    // exactly that delta, before the service's post-discovery write gate.
+                    var newRedlineHits = RedlinePartitionHits(partitions.Select(p => p.PartitionName))
+                        .Where(name => !redlinePreScan.Contains(name, StringComparer.OrdinalIgnoreCase))
+                        .ToList();
+                    if (newRedlineHits.Count > 0)
+                    {
+                        RedlineDeltaOutcome delta = ConfirmRedlineDeltaOnBackground(
+                            newRedlineHits, "The USB Update flash (partitions discovered after unpacking)");
+                        if (!RedlineDeltaVerdict.AllowsWrite(delta))
+                        {
+                            // Declined and timed out are different conclusions (D-23c): both cancel
+                            // before any write, but the message says which one happened, and the
+                            // conclusion is recorded rather than shown once in a closing window.
+                            string conclusion = RedlineDeltaVerdict.Describe(delta, newRedlineHits);
+                            OperationOutcome recordedOutcome = delta == RedlineDeltaOutcome.TimedOut
+                                ? OperationOutcome.TimedOut
+                                : OperationOutcome.Cancelled;
+                            OperationConclusionRecord.Record("gui-usb-update", recordedOutcome, conclusion);
+                            cancellationTokenSource.Cancel();
+                            Dispatcher.UIThread.InvokeAsync(() => flashDialog.SetOverallComplete(false, conclusion));
+                        }
+                    }
                 };
 
                 _usbUpdateFlasherService.OnPartitionProgress += (index, name, progress) =>
@@ -1023,22 +1227,39 @@ namespace Kirin_Tool
                     flashDialog.CompletePartitionByIndex(index, success, message);
                 };
 
-                await Task.Run(() => _usbUpdateFlasherService.FlashPartitions(filesData, cancellationTokenSource.Token));
+                // Pre-op backup before the USB Update flash; best effort, never aborts.
+                await RunPreOpBackupAsync(allPartitions.Select(p => p.Partition.Name), "gui-usb-update", flashDialog);
 
-                flashDialog.SetOverallComplete(true, "USB Update flash completed successfully!");
+                UsbUpdateVerdict verdict = await Task.Run(() => _usbUpdateFlasherService.FlashPartitions(filesData, cancellationTokenSource.Token, allowRedline: allowRedline));
+
+                // Three states straight from the transfer verdict (D-04, docs/usb-update-verdict.md):
+                // "completed successfully" is reserved for a verified transfer. A partial transfer
+                // (some selected partition was skipped, missing, cut short or unhandshaken) and a
+                // failed one (nothing written) are both failures of the operation's goal.
+                if (verdict.Verified)
+                {
+                    CompleteGuiOperation(flashDialog, "gui-usb-update", OperationOutcome.Verified, "USB Update flash verified — " + verdict.Describe());
+                }
+                else if (verdict.Outcome == UsbUpdateOutcome.Partial)
+                {
+                    CompleteGuiOperation(flashDialog, "gui-usb-update", OperationOutcome.Partial, "USB Update flash PARTIAL — " + verdict.Describe());
+                }
+                else
+                {
+                    CompleteGuiOperation(flashDialog, "gui-usb-update", OperationOutcome.Failed, "USB Update flash FAILED — " + verdict.Describe());
+                }
             }
             catch (OperationCanceledException)
             {
-                flashDialog.SetOverallComplete(false, "USB Update flash was cancelled by user");
+                CompleteGuiOperation(flashDialog, "gui-usb-update", OperationOutcome.Cancelled, "USB Update flash was cancelled by user");
             }
             catch (Exception ex)
             {
                 string errorMsg = $"USB Update flash failed: {ex.Message}";
-                flashDialog.SetOverallComplete(false, errorMsg);
+                CompleteGuiOperation(flashDialog, "gui-usb-update", OperationOutcome.Failed, errorMsg);
             }
             finally
             {
-                _activeUsbUpdateDialog = null;
                 _usbUpdateFlasherService.OnExtractionStarted = null;
                 _usbUpdateFlasherService.OnExtractionProgress = null;
                 _usbUpdateFlasherService.OnPartitionsDiscovered = null;
@@ -1080,8 +1301,11 @@ namespace Kirin_Tool
             }
 
             using var cancellationTokenSource = new CancellationTokenSource();
+            // R2 (audit 2026-11-15 §4): registered so closing the window cancels this operation and
+            // its fastboot child tree (see OperationCancellation) instead of leaving an orphan.
+            using var operationCancellationRegistration = OperationCancellation.Track(cancellationTokenSource);
 
-            var allPartitions = new List<(PartitionInfo Partition, string Source)>();
+            var allPartitions = new List<(PartitionInfo Partition, string? Source)>();
 
             if (BasePtableFile.HasFile && BasePtableFile.SelectedPartitions != null && BasePtableFile.SelectedPartitions.Count > 0)
             {
@@ -1125,6 +1349,14 @@ namespace Kirin_Tool
                 return;
             }
 
+            bool allowRedline = await ConfirmRedlineWriteAsync(
+                allPartitions.Select(p => p.Partition.Name),
+                "The Full OTA flash");
+            if (!allowRedline)
+            {
+                return;
+            }
+
             var selectedFileTypes = new List<string>();
             if (BasePtableFile.HasFile) selectedFileTypes.Add("Base PTABLE");
             if (BaseUpdateFile.HasFile) selectedFileTypes.Add("Base UPDATE");
@@ -1150,18 +1382,19 @@ namespace Kirin_Tool
 
                 var flashResult = await Task.Run(async () =>
                 {
-                    return await FlashFullOtaPartitions(allPartitions, flashDialog, cancellationTokenSource.Token);
+                    return await FlashFullOtaPartitions(allPartitions, flashDialog, cancellationTokenSource.Token, allowRedline);
                 }, cancellationTokenSource.Token);
 
-                flashDialog.SetOverallComplete(flashResult.IsSuccess, flashResult.Message);
+                CompleteGuiOperation(flashDialog, "gui-full-ota", OperationConclusionRecord.FromSuccess(flashResult.IsSuccess), flashResult.Message);
+
             }
             catch (OperationCanceledException)
             {
-                flashDialog.SetOverallComplete(false, "OTA flash was cancelled by user");
+                CompleteGuiOperation(flashDialog, "gui-full-ota", OperationOutcome.Cancelled, "OTA flash was cancelled by user");
             }
             catch (Exception ex)
             {
-                flashDialog.SetOverallComplete(false, $"OTA flash failed: {ex.Message}");
+                CompleteGuiOperation(flashDialog, "gui-full-ota", OperationOutcome.Failed, $"OTA flash failed: {ex.Message}");
             }
             finally
             {
@@ -1185,22 +1418,33 @@ namespace Kirin_Tool
                     catch (OperationCanceledException) { }
                 }
             }
+
         }
 
         private async Task<(bool IsSuccess, string Message)> FlashFullOtaPartitions(
-        List<(PartitionInfo Partition, string Source)> partitions,
+        List<(PartitionInfo Partition, string? Source)> partitions,
         ProcessDialogUapp progressDialog,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool allowRedline = false)
         {
+            // D-16: shared pre-write battery floor (the same object the CLI and MCP paths ask).
+            if (!await EnsureBatteryAllowsWriteAsync("The full OTA flash"))
+                return (false, "Refused: battery below " + BatteryGate.MinimumPercent + "%");
+
             int successCount = 0;
             int totalCount = partitions.Count;
-            string lastError = string.Empty;
-            string tempDirectory = null;
+            string? lastError = string.Empty;
+            string? tempDirectory = null;
+
+            // Pre-op backup before the first write; best effort, never aborts the flash.
+            await RunPreOpBackupAsync(partitions.Select(p => p.Partition.Name), "gui-full-ota", progressDialog);
 
             try
             {
                 var updateAppPath = partitions.First().Partition.UpdateAppFilePath;
-                var updateAppDirectory = Path.GetDirectoryName(updateAppPath);
+                // Invariant: UpdateAppFilePath is always set by the OTA scanner to a full file
+                // path under an existing directory, so GetDirectoryName never returns null here.
+                var updateAppDirectory = Path.GetDirectoryName(updateAppPath)!;
                 tempDirectory = Path.Combine(updateAppDirectory, $"temp_full_ota_{DateTime.Now:yyyyMMdd_HHmmss}");
 
                 if (!Directory.Exists(tempDirectory))
@@ -1258,16 +1502,25 @@ namespace Kirin_Tool
                 for (int i = 0; i < partitions.Count; i++)
                 {
                     var (partition, source) = partitions[i];
-                    string tempFilePath = null;
+                    string? tempFilePath = null;
                     string uniquePartitionId = $"{partition.Name} ({source})";
 
                     try
                     {
                         cancellationToken.ThrowIfCancellationRequested();
 
+                        if (!allowRedline && IsRedlinePartition(partition.Name))
+                        {
+                            progressDialog.CompletePartitionByIndex(i, false, "Blocked: redline partition");
+                            lastError = $"Blocked write to redline partition {partition.Name}";
+                            continue;
+                        }
+
                         progressDialog.UpdateCurrentPartitionByIndex(i, source == "Merged Super" ? "Preparing merged image..." : $"Extracting from {source}...", 25);
 
-                        tempFilePath = Path.Combine(tempDirectory, $"{partition.Name}_{source.Replace(" ", "_")}_{i}.img");
+                        // Invariant: extraction sources are labelled ("Base UPDATE", "Merged Super", ...);
+                        // a null label never reaches this branch (only the unpacked-package loop does).
+                        tempFilePath = Path.Combine(tempDirectory, $"{partition.Name}_{source!.Replace(" ", "_")}_{i}.img");
 
                         if (source == "Merged Super" && File.Exists(partition.UpdateAppFilePath))
                         {
@@ -1285,17 +1538,19 @@ namespace Kirin_Tool
                         string flashPartitionName = partition.Name;
                         var flashResult = await _fastbootClient.FlashPartition(flashPartitionName, tempFilePath);
 
-                        if (flashResult.IsSuccess)
+                        // Exit code 0 alone is not proof: a write only counts when the
+                        // fastboot client printed OKAY for it.
+                        bool flashConfirmed = flashResult.IsSuccess &&
+                            (flashResult.Output ?? string.Empty).Contains("OKAY", StringComparison.OrdinalIgnoreCase);
+
+                        if (flashConfirmed)
                         {
                             progressDialog.CompletePartitionByIndex(i, true);
                             successCount++;
                         }
                         else
                         {
-                            string shortError = flashResult.Output;
-                            if (shortError.Length > 200) shortError = shortError.Substring(0, 200) + "...";
-
-                            progressDialog.CompletePartitionByIndex(i, false, $"Failed");
+                            progressDialog.CompletePartitionByIndex(i, false, FlashFailureDescription(flashResult.Output));
                             lastError = $"Command: fastboot {flashResult.Arguments}\nOutput: {flashResult.Output}";
                         }
                     }
@@ -1419,6 +1674,22 @@ namespace Kirin_Tool
                 return;
             }
 
+            // VCOM loader injection writes BootROM RAM through the same service the CLI/MCP
+            // face uses, so it must pass the shared approval gate first (docs/approval-gate.md).
+            // The operation session opens *before* the gate, so the approval decision, the frames
+            // and the fastboot command that follows all land on one timeline (docs/log-merge.md).
+            using var capability = OperationLogger.CapabilityScope("vcom-unlock");
+            OperationLogger.BeginSession(VcomSessionLogger.SessionOp, "vcom", new[] { "--cpu", cpu }, "gui unlock-fastboot");
+
+            ApprovalAdmission? admission = await RequestGuiApprovalAsync(ApprovalRequests.For(
+                "vcom-unlock",
+                argv: new[] { "vcom-unlock", "--cpu", cpu },
+                targets: FirmwareUnlocker.CpuAddresses[cpu].Select(static p => p.Name)));
+            if (admission == null) return;
+
+            // approvalId ties every following line back to the human answer in approvals.jsonl.
+            using var approvalContext = OperationLogger.CapabilityScope("vcom-unlock", admission.Request.Fingerprint);
+
             if (cpu == "hisi820" || cpu == "hisi985")
             {
                 var warningResult = await _dialogService.ShowConfirmDialog(
@@ -1445,10 +1716,49 @@ namespace Kirin_Tool
 
             bool useFastFlashLoader = cpu == "hisi980" && UseFastFlashLoaderSwitch.IsChecked == true;
 
-            var dialogShowTask = _dialogService.ShowDialog(dialog);
-            var unlockResult = await _firmwareUnlocker.UnlockFastboot(cpu, progressItems, overallProgress, interactionHandler, useFastFlashLoader);
+            // One audit file per VCOM session: every progress line, frame, ACK and prompt goes
+            // there, so a failed attempt can be reconciled afterwards (who held the tty, which
+            // frame repeated). The path stays visible in the dialog after it closes.
+            using var sessionLog = VcomSessionLogger.Create(cpu);
+            dialog.ShowLogPath(sessionLog.FilePath ?? "(disabled)");
+            // The session directory (not just one file) is what a later reader needs: it holds the
+            // JSONL timeline, the human transcript and summary.json.
+            dialog.ShowSessionDirectory(sessionLog.SessionDirectory ?? "(no session directory)");
+            // ACK ledger: every frame the flasher writes is counted here, so the dialog can state
+            // whether the device answered instead of inferring "success" from "no exception".
+            var ledger = new VcomAckLedger();
+            var flasherOptions = new VcomFlasherOptions
+            {
+                Logger = sessionLog,
+                FrameObserver = frame => ledger.OnFrame(frame),
+            };
+            var unlockOptions = new UnlockOptions
+            {
+                Logger = sessionLog,
+                Flasher = flasherOptions,
+                StageBeginObserver = stage => ledger.EnterStage(stage),
+            };
 
-            dialog.ShowCloseButton(unlockResult.IsSuccess, unlockResult.IsSuccess ? "Unlock Complete" : "Unlock Failed");
+            var dialogShowTask = _dialogService.ShowDialog(dialog);
+            var unlockResult = await _firmwareUnlocker.UnlockFastboot(cpu, progressItems, overallProgress, interactionHandler, useFastFlashLoader, unlockOptions);
+
+            if (!unlockResult.IsSuccess && sessionLog.FilePath != null)
+                dialog.UpdateOverallStatus($"{unlockResult.Message} (session: {sessionLog.SessionDirectory ?? "(none)"}, log: {sessionLog.FilePath})");
+
+            // Two independent facts: the frames went out (applied) and the device answered (verified).
+            var verdict = unlockResult.IsSuccess
+                ? VcomVerdict.From(ledger.Total, flasherOptions.AckMode)
+                : VcomVerdict.Failed(ledger.Total, UnlockVerdictText.FailureReason(unlockResult.FailureKind));
+            if (unlockResult.IsSuccess)
+            {
+                dialog.ShowVerdict(verdict.Verified,
+                    verdict.Verified ? "Upload Verified" : "Uploaded — Unverified",
+                    UnlockVerdictText.Explain(verdict) + " " + UnlockVerdictText.Evidence(verdict.Counts));
+            }
+            else
+            {
+                dialog.ShowCloseButton(false, "Unlock Failed");
+            }
             await dialogShowTask;
         }
 
@@ -1460,12 +1770,33 @@ namespace Kirin_Tool
                 return;
             }
 
+            // XLOADER is rewritten by this path, so it goes through the approval gate first
+            // (redline/irreversible => typed confirm phrase in the dialog).
+            ApprovalAdmission? admission = await RequestGuiApprovalAsync(ApprovalRequests.For(
+                "usb-testpoint",
+                argv: new[] { enter ? "sw-testpoint-enter" : "sw-testpoint-exit", SwTpUpdateFile.FilePath },
+                targets: new[] { "XLOADER" }));
+            if (admission == null) return;
+
+            // The service returns normally only on its success path and throws on every failure
+            // path (patch verification, VCOM transfer result, fastboot flash), so "no exception"
+            // is the service's verdict - not a dialog default. It still does not prove that the
+            // device reached the requested mode, which is why the texts below say what was and
+            // was not confirmed.
             try
             {
                 if (enter)
                 {
-                    await _swTpService.EnterSoftwareTestpoint(SwTpUpdateFile.FilePath);
-                    await ShowMessageBox("Success", "Successfully entered VCOM mode!");
+                    // Invariant: this handler is only reachable with the SwTp OTA package loaded
+                    // (gated earlier), so FilePath is set; a null still surfaces as the service's
+                    // own "update.app missing" error, as before.
+                    await _deviceWriteOps.SoftwareTestpointAsync(admission.RequireTicket(), true, SwTpUpdateFile.FilePath!);
+                    await ShowMessageBox("Transfer Completed - Mode Unknown",
+                        "The software-testpoint XLOADER transfer returned without an error report from the service.\n\n" +
+                        "Whether the device actually switched to VCOM mode is Unknown from here: while the device sits in VCOM " +
+                        "there is no fastboot read-back that could confirm it.\n\n" +
+                        "Confirm it on the host before starting the USB Update flash: the device must enumerate as " +
+                        "12d1:3609 (USB Update / VCOM port). If it does not, nothing was written and the testpoint entry has to be retried.");
                 }
                 else
                 {
@@ -1475,8 +1806,29 @@ namespace Kirin_Tool
                         return;
                     }
 
-                    await _swTpService.ExitSoftwareTestpoint(SwTpUpdateFile.FilePath);
-                    await ShowMessageBox("Success", "XLOADER restored successfully!");
+                    // Same invariant as the enter branch: the SwTp package is loaded (gated earlier).
+                    await _deviceWriteOps.SoftwareTestpointAsync(admission.RequireTicket(), false, SwTpUpdateFile.FilePath!);
+
+                    // The service only checks the flash exit code, so read the device back before
+                    // claiming the XLOADER restore worked.
+                    var verify = await _fastbootClient.QueryVariableAsync("product");
+                    switch (ClassifyCommandOutput(verify.Output))
+                    {
+                        case CommandOutcome.Succeeded:
+                            await ShowMessageBox("Success",
+                                "XLOADER was flashed back and the device answers fastboot getvar product again (OKAY).");
+                            break;
+                        case CommandOutcome.Failed:
+                            await ShowMessageBox("Restore Not Confirmed",
+                                "The XLOADER flash returned, but the device no longer answers fastboot getvar product.\n\n" +
+                                $"Last output:\n{OutputTail(verify.Output)}");
+                            break;
+                        default:
+                            await ShowMessageBox("No Write Confirmed",
+                                "The XLOADER flash returned, but the read-back printed neither OKAY nor ERROR, so the restore is not confirmed.\n\n" +
+                                $"Last output:\n{OutputTail(verify.Output)}");
+                            break;
+                    }
                 }
             }
             catch (Exception ex)
@@ -1486,133 +1838,6 @@ namespace Kirin_Tool
             }
         }
 
-
-        private async Task<(bool IsSuccess, string Message)> FlashPartitionsWithProgress(List<PartitionInfo> selectedPartitions, ProcessDialogUapp progressDialog, CancellationToken cancellationToken)
-        {
-            var partitionsToFlash = selectedPartitions
-                .Where(p => !IsSkipPartition(p.Name))
-                .ToList();
-
-            var skippedPartitions = selectedPartitions.Where(p => IsSkipPartition(p.Name)).ToList();
-            foreach (var skipped in skippedPartitions)
-            {
-            }
-
-            if (partitionsToFlash.Count == 0)
-            {
-                return (false, "All selected partitions were marked as 'skip' - nothing to flash.");
-            }
-
-            int successCount = 0;
-            int totalCount = partitionsToFlash.Count;
-            string lastError = string.Empty;
-            string tempDirectory = null;
-
-            try
-            {
-                var updateAppPath = partitionsToFlash.First().UpdateAppFilePath;
-                var updateAppDirectory = Path.GetDirectoryName(updateAppPath) ?? Directory.GetCurrentDirectory();
-                tempDirectory = Path.Combine(updateAppDirectory, $"temp_flash_{DateTime.Now:yyyyMMdd_HHmmss}");
-
-                if (!Directory.Exists(tempDirectory))
-                {
-                    Directory.CreateDirectory(tempDirectory);
-                }
-
-                for (int i = 0; i < partitionsToFlash.Count; i++)
-                {
-                    var partition = partitionsToFlash[i];
-                    string tempFilePath = null;
-
-                    try
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-
-                        progressDialog.UpdateCurrentPartition(partition.Name, "Extracting...", 25);
-
-                        tempFilePath = Path.Combine(tempDirectory, $"{partition.Name}.img");
-                        await ExtractPartitionToTempDirectoryWithCancellation(partition, tempFilePath, cancellationToken);
-
-                        cancellationToken.ThrowIfCancellationRequested();
-
-                        progressDialog.UpdateCurrentPartition(partition.Name, "Flashing...", 75);
-
-                        string flashPartitionName = partition.Name.Equals("efi", StringComparison.OrdinalIgnoreCase) ? "ptable" : partition.Name;
-                        var flashResult = await _fastbootClient.FlashPartition(flashPartitionName, tempFilePath);
-
-                        if (flashResult.IsSuccess)
-                        {
-                            progressDialog.CompletePartition(partition.Name, true);
-                            successCount++;
-                        }
-                        else
-                        {
-                            progressDialog.CompletePartition(partition.Name, false, "Flash failed");
-                            lastError = flashResult.Output;
-                        }
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        progressDialog.CompletePartition(partition.Name, false, "Cancelled");
-
-                        if (tempFilePath != null && File.Exists(tempFilePath))
-                        {
-                            try
-                            {
-                                File.Delete(tempFilePath);
-                            }
-                            catch (Exception ex)
-                            {
-                            }
-                        }
-
-                        throw;
-                    }
-                    catch (Exception ex)
-                    {
-                        progressDialog.CompletePartition(partition.Name, false, ex.Message);
-                        lastError = ex.Message;
-                    }
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                return (false, "Operation was cancelled by user");
-            }
-            finally
-            {
-                if (tempDirectory != null && Directory.Exists(tempDirectory))
-                {
-                    try
-                    {
-                        Directory.Delete(tempDirectory, true);
-                    }
-                    catch (Exception ex)
-                    {
-                        try
-                        {
-                            var files = Directory.GetFiles(tempDirectory);
-                            foreach (var file in files)
-                            {
-                                File.Delete(file);
-                            }
-
-                            Directory.Delete(tempDirectory);
-                        }
-                        catch (Exception ex2)
-                        {
-                        }
-                    }
-                }
-            }
-
-            bool allSuccessful = successCount == totalCount;
-            string message = allSuccessful
-                ? $"Successfully flashed all {totalCount} partitions!"
-                : $"Completed {successCount}/{totalCount} partitions.";
-
-            return (allSuccessful, message);
-        }
 
         private async Task ExtractPartitionToTempDirectoryWithCancellation(PartitionInfo partition, string outputPath, CancellationToken cancellationToken)
         {
@@ -1656,7 +1881,7 @@ namespace Kirin_Tool
                     {
                         File.Delete(outputPath);
                     }
-                    catch (Exception ex)
+                    catch (Exception)
                     {
                     }
                 }
@@ -1714,117 +1939,347 @@ namespace Kirin_Tool
         private bool IsSkipPartition(string partitionName, bool isUsbMode = false)
         {
             if (isUsbMode) return false;
+            return FlashPolicy.ShouldSkip(partitionName);
+        }
 
-            if (string.IsNullOrWhiteSpace(partitionName))
-                return true;
+        // Device-keyed partitions: a write here is unrecoverable without a verified backup.
+        // The token set and the baseband exact-name set now live in Utils/FlashPolicy.cs, which
+        // the CLI and the USB-update service share, so the GUI cannot drift away from them.
+        internal static bool IsRedlinePartition(string partitionName) => FlashPolicy.IsRedline(partitionName);
 
-            var skipPartitions = new List<string>
+        private static List<string> RedlinePartitionHits(IEnumerable<string> partitionNames) =>
+            FlashPolicy.RedlineHits(partitionNames).ToList();
+
+        /// <summary>
+        /// Hard gate in front of every GUI write path. Returns false before a single write
+        /// when the pending set touches a redline partition and the user does not explicitly
+        /// confirm THIS operation; the confirmation is never remembered between operations.
+        /// </summary>
+        /// <summary>
+        /// Installs the GUI approval gate and the IPC channel that lets an MCP client hand its
+        /// request to this window (docs/approval-gate.md §3.3). The IPC handler runs the very same
+        /// gate the buttons use, on the UI thread, so an MCP-originated write is approved by the
+        /// same dialog, and lands in the same audit trail).
+        /// </summary>
+        private void StartApprovalGate()
+        {
+            ApprovalGates.Install(new GuiApprovalGate(new AvaloniaApprovalPrompt(_dialogService), _approvalCache));
+
+            _approvalServer = new GuiApprovalServer(async (request, cancellationToken) =>
+                await Dispatcher.UIThread.InvokeAsync(async () =>
+                {
+                    // Origin stays "mcp" in the request so the dialog and the audit line show who
+                    // asked; the gate that answers it is this window's GUI gate.
+                    ApprovalDecision decision = await ApprovalGates.Current.RequestAsync(request, cancellationToken);
+                    return decision switch
+                    {
+                        // TypedPhrase carries what the operator actually typed (the GUI gate
+                        // already compared it with request.ConfirmPhrase); the MCP gate compares
+                        // the same string itself instead of trusting a bare boolean (§2.2).
+                        ApprovalDecision.Approved approved => new GuiApprovalAnswer(
+                            approved.Scope == ApprovalScope.Session ? ApprovalPromptOutcome.ApprovedForSession : ApprovalPromptOutcome.Approved,
+                            TypedConfirm: request.RequiresTypedConfirm,
+                            Reason: null,
+                            Scope: approved.Scope,
+                            TypedPhrase: approved.TypedPhrase),
+                        ApprovalDecision.TimedOut => new GuiApprovalAnswer(ApprovalPromptOutcome.TimedOut),
+                        ApprovalDecision.Denied denied => new GuiApprovalAnswer(ApprovalPromptOutcome.Denied, false, denied.Reason),
+                        ApprovalDecision.NotSupported notSupported => new GuiApprovalAnswer(ApprovalPromptOutcome.Denied, false, notSupported.Instruction),
+                        _ => new GuiApprovalAnswer(ApprovalPromptOutcome.Denied, false, "not approved"),
+                    };
+                }));
+
+            if (_approvalServer?.Start() != true)
+                ProcessRunner.WriteDiagnostic("ApprovalGate", "GUI approval IPC channel could not be started; MCP clients will be told to use the CLI.");
+        }
+
+        /// <summary>
+        /// The single GUI gate helper: ask, and on refusal tell the user why instead of silently
+        /// returning. Every write handler in this file goes through here.
+        /// </summary>
+        private async Task<ApprovalAdmission?> RequestGuiApprovalAsync(ApprovalRequest request)
+        {
+            ApprovalAdmission admission = await ApprovalGuard.AdmitAsync(request);
+            if (admission.IsApproved) return admission;
+
+            await ShowMessageBox("Approval Required", ApprovalText.Describe(admission.Decision));
+            return null;
+        }
+
+        /// <summary>
+        /// Redline-capable flash paths (Full OTA / flashing XML / USB Update / rescue / oeminfo)
+        /// share this funnel: one gate request that lists the partitions about to be written.
+        /// </summary>
+        private async Task<bool> ConfirmRedlineWriteAsync(IEnumerable<string> partitionNames, string operation, string capabilityId = "flash-ota")
+        {
+            var names = partitionNames.Where(name => !string.IsNullOrWhiteSpace(name)).Distinct().ToList();
+            var hits = RedlinePartitionHits(names);
+
+            var summary = new List<string>
             {
-                "sha256rsa", "crc", "curver", "verlist", "package_type",
-                "base_verlist", "base_ver", "ptable_cust", "cust_verlist",
-                "cust_ver", "preload_verlist", "preload_ver", "ptable_preload"
+                operation,
+                hits.Count == 0
+                    ? "no redline partition in this plan"
+                    : $"{hits.Count} device-keyed (redline) partition(s): {string.Join(", ", hits)}",
+                "pre-op backup runs before the first write",
             };
 
-            string lowerName = partitionName.ToLowerInvariant();
-            return skipPartitions.Any(skip => lowerName.Contains(skip));
+            ApprovalAdmission? admission = await RequestGuiApprovalAsync(ApprovalRequests.For(
+                capabilityId,
+                argv: new[] { "fastboot", "flash", "<selected partitions>", operation },
+                targets: names,
+                summary: summary));
+
+            return admission != null;
         }
 
         private bool IsSecurePartition(string name, string identifier)
         {
-            var securePartitions = new[] { "modem_secure", "oeminfo", "nvme", "nvm", "modemst1", "modemst2", "fsg", "persist" };
-            return securePartitions.Any(p => 
-                (name != null && name.Equals(p, StringComparison.OrdinalIgnoreCase)) ||
-                (identifier != null && identifier.Equals(p, StringComparison.OrdinalIgnoreCase)));
+            return IsRedlinePartition(name) || IsRedlinePartition(identifier);
+        }
+
+        /// <summary>
+        /// Runs the redline confirmation for a diff computed on a worker thread (the USB
+        /// Update post-discovery callback) and blocks that worker until the UI answers.
+        ///
+        /// D-23(c) / audit S34: the answer is a three-state <see cref="RedlineDeltaOutcome"/>,
+        /// not a bool. "The dialog was never answered inside the bounded wait" used to be
+        /// indistinguishable from "the user said no": both cancelled silently. A timeout is now
+        /// reported as <see cref="RedlineDeltaOutcome.TimedOut"/>, so the caller can print an
+        /// explicit "cancelled by timeout" conclusion and record it.
+        /// </summary>
+        private RedlineDeltaOutcome ConfirmRedlineDeltaOnBackground(List<string> newRedlineHits, string operation)
+        {
+            var answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Dispatcher.UIThread.Post(async () =>
+            {
+                try { answer.TrySetResult(await ConfirmRedlineWriteAsync(newRedlineHits, operation)); }
+                catch (Exception ex)
+                {
+                    ProcessRunner.WriteDiagnostic("ConfirmRedlineDeltaOnBackground", ex.ToString());
+                    answer.TrySetResult(false);
+                }
+            });
+
+            // Bounded wait: if the dialog can never be answered, abort instead of
+            // deadlocking the flash worker thread.
+            var completed = Task.WhenAny(answer.Task, Task.Delay(RedlineDeltaVerdict.Timeout)).GetAwaiter().GetResult();
+            bool answered = completed == answer.Task;
+            RedlineDeltaOutcome outcome = RedlineDeltaVerdict.FromAnswer(answered, answered && answer.Task.Result);
+
+            ProcessRunner.WriteDiagnostic("RedlineDelta",
+                RedlineDeltaVerdict.Token(outcome) + ": " +
+                RedlineDeltaVerdict.Describe(outcome, newRedlineHits));
+            return outcome;
         }
 
         private async Task HandleFrpRemove()
         {
+            // Irreversible erase: the approval gate asks before the first erase command is sent,
+            // and because frp/config are redline targets it requires the typed confirm phrase.
+            ApprovalAdmission? admission = await RequestGuiApprovalAsync(ApprovalRequests.For(
+                "frp-remove",
+                argv: new[] { "fastboot", "erase", "frp", "erase", "config", "oem", "frp-erase" },
+                targets: new[] { "frp", "config" }));
+            if (admission == null)
+            {
+                await ShowMessageBox("Cancelled", "FRP Lock removal aborted; nothing was erased.");
+                return;
+            }
+
             var frpDialog = new FrpStepDialog();
             var dialogTask = _dialogService.ShowDialog(frpDialog);
 
             frpDialog.UpdateOverallStatus("Starting FRP Lock removal...");
 
-            var frpResult = await _fastbootClient.EraseFrpWithSteps();
+            var frpResult = await _deviceWriteOps.FrpEraseAsync(admission.RequireTicket());
 
+            // A step only counts when fastboot exited 0 AND printed OKAY; that check lives in
+            // FastbootClient.EraseFrpWithSteps, the dialog never defaults to success.
             await Task.Delay(500);
             frpDialog.UpdateStepStatus(1, frpResult.Step1Success);
-            frpDialog.UpdateOverallStatus("Step 1 completed!");
+            frpDialog.UpdateOverallStatus($"Step 1/3 (erase frp): {(frpResult.Step1Success ? "OKAY" : "no OKAY")}");
 
             await Task.Delay(500);
             frpDialog.UpdateStepStatus(2, frpResult.Step2Success);
-            frpDialog.UpdateOverallStatus("Step 2 completed!");
+            frpDialog.UpdateOverallStatus($"Step 2/3 (erase config): {(frpResult.Step2Success ? "OKAY" : "no OKAY")}");
 
             await Task.Delay(500);
             frpDialog.UpdateStepStatus(3, frpResult.Step3Success);
+            frpDialog.UpdateOverallStatus($"Step 3/3 (oem frp-erase): {(frpResult.Step3Success ? "OKAY" : "no OKAY")}");
+
+            string frpEvidence = OutputTail(
+                !frpResult.Step1Success ? frpResult.Step1Output :
+                !frpResult.Step2Success ? frpResult.Step2Output :
+                frpResult.Step3Output);
 
             string finalStatus;
             if (frpResult.AllStepsFailed)
             {
-                finalStatus = "FRP Lock removal failed!";
+                finalStatus = $"FRP Lock removal failed: none of the 3 erase commands returned OKAY. Last output: {frpEvidence}";
             }
             else if (frpResult.SuccessfulStepsCount == 3)
             {
-                finalStatus = "FRP Lock removal completed successfully!";
+                finalStatus = "All 3 FRP erase commands returned OKAY - the FRP / Find My Phone state itself is not verified on this path.";
             }
             else
             {
-                finalStatus = $"FRP Lock removal partially completed ({frpResult.SuccessfulStepsCount}/3 steps succeeded).";
+                finalStatus = $"{frpResult.SuccessfulStepsCount}/3 FRP erase commands returned OKAY - FRP and Find My Phone state were not verified, this fastboot path has no reliable read-back for them. Last output: {frpEvidence}";
             }
 
             frpDialog.UpdateOverallStatus(finalStatus);
-            frpDialog.ShowCloseButton(frpResult.OverallSuccess);
+            frpDialog.ShowCloseButton(frpResult.SuccessfulStepsCount == 3);
 
             await dialogTask;
         }
 
+        /// <summary>
+        /// downgrade-erase — the GUI face of capability 'downgrade-erase' (Services/Capabilities/
+        /// CapabilityRegistry.cs). The four oem oeminfoerase-*ver commands are an irreversible redline
+        /// erase of the oeminfo version records, so this handler asks the same approval gate and calls
+        /// the same DeviceWriteOps method as the CLI command and the MCP tool do (D-13, same shape as
+        /// D-01 / HandleOemInfoFlash). The plan-only variant lives in the CLI command downgrade-enable
+        /// and has no GUI face: this button erases, nothing here merely prints a plan.
+        /// </summary>
         private async Task HandleEnableDowngrade()
         {
+            ApprovalAdmission? admission = await RequestGuiApprovalAsync(ApprovalRequests.For(
+                "downgrade-erase",
+                argv: new[]
+                {
+                    "fastboot", "oem", "oeminfoerase-amssver", "oem", "oeminfoerase-basever",
+                    "oem", "oeminfoerase-custver", "oem", "oeminfoerase-preloadver",
+                },
+                targets: new[]
+                {
+                    "oeminfo", "oeminfoerase-amssver", "oeminfoerase-basever",
+                    "oeminfoerase-custver", "oeminfoerase-preloadver",
+                },
+                summary: new[]
+                {
+                    "erases the OEMINFO version fields amss/base/cust/preload (4 x oem oeminfoerase-*ver)",
+                    "oeminfo is a redline partition: this erase cannot be undone by this tool",
+                    "OKAY only proves a command ran; whether a downgrade is now possible is NOT verified",
+                }));
+            if (admission == null)
+            {
+                await ShowMessageBox("Downgrade Cancelled",
+                    "Enable Downgrade was cancelled at the approval gate; no version field was erased.");
+                return;
+            }
+
             var downgradeDialog = new EnableDowngradeStepDialog();
             var dialogTask = _dialogService.ShowDialog(downgradeDialog);
 
             downgradeDialog.UpdateOverallStatus("Starting Enable Downgrade...");
 
-            var result = await _fastbootClient.EnableDowngradeWithSteps();
+            EnableDowngradeResult result;
+            try
+            {
+                // The ticket comes from the gate above: there is no other way into this erase.
+                result = await _deviceWriteOps.EnableDowngradeAsync(admission.RequireTicket());
+            }
+            catch (Exception ex)
+            {
+                downgradeDialog.UpdateOverallStatus("Enable Downgrade failed: " + ex.Message);
+                downgradeDialog.ShowCloseButton(false);
+                await dialogTask;
+                return;
+            }
 
+            // A step only counts when fastboot exited 0 AND printed OKAY
+            // (FastbootClient.EnableDowngradeWithSteps). See the final line for what that means.
+            // The four delays below are presentation only (audit BB-18): they pace the step rows and
+            // are not part of the write. They are deliberately unchanged by the D-13 gate wiring.
             await Task.Delay(500);
             downgradeDialog.UpdateStepStatus(1, result.Step1Success);
-            downgradeDialog.UpdateOverallStatus("Step 1 " + (result.Step1Success ? "Completed" : "Failed"));
+            downgradeDialog.UpdateOverallStatus($"Step 1/4 (oeminfoerase-amssver): {(result.Step1Success ? "OKAY" : "no OKAY")}");
 
             await Task.Delay(500);
             downgradeDialog.UpdateStepStatus(2, result.Step2Success);
-            downgradeDialog.UpdateOverallStatus("Step 2 " + (result.Step2Success ? "Completed" : "Failed"));
+            downgradeDialog.UpdateOverallStatus($"Step 2/4 (oeminfoerase-basever): {(result.Step2Success ? "OKAY" : "no OKAY")}");
 
             await Task.Delay(500);
             downgradeDialog.UpdateStepStatus(3, result.Step3Success);
-            downgradeDialog.UpdateOverallStatus("Step 3 " + (result.Step3Success ? "Completed" : "Failed"));
+            downgradeDialog.UpdateOverallStatus($"Step 3/4 (oeminfoerase-custver): {(result.Step3Success ? "OKAY" : "no OKAY")}");
 
             await Task.Delay(500);
             downgradeDialog.UpdateStepStatus(4, result.Step4Success);
-            downgradeDialog.UpdateOverallStatus("Step 4 " + (result.Step4Success ? "Completed" : "Failed"));
+            downgradeDialog.UpdateOverallStatus($"Step 4/4 (oeminfoerase-preloadver): {(result.Step4Success ? "OKAY" : "no OKAY")}");
 
+            string downgradeEvidence = OutputTail(
+                !result.Step1Success ? result.Step1Output :
+                !result.Step2Success ? result.Step2Output :
+                !result.Step3Success ? result.Step3Output :
+                result.Step4Output);
+
+            // OKAY only proves that the oeminfoerase command was accepted and executed. It does
+            // not prove that the version records were cleared or that a downgrade is now
+            // possible, and there is no getvar that reads those records back.
             string finalStatus;
             if (result.AllStepsFailed)
             {
-                finalStatus = "Failed to enable downgrade!";
+                finalStatus = $"Enable Downgrade failed: no version-record erase returned OKAY. Last output: {downgradeEvidence}";
             }
             else if (result.SuccessfulStepsCount == 4)
             {
-                finalStatus = "Downgrade enabled successfully!";
+                finalStatus =
+                    "All 4 version-record erases returned OKAY - OKAY only means the commands were executed, " +
+                    "the records were not verified as cleared and a downgrade is NOT confirmed to be possible. " +
+                    "Verify with 'fastboot oem dump-emmc oeminfo <file>' and compare the version records, or simply attempt the downgrade.";
             }
             else
             {
-                finalStatus = "Failed to enable downgrade!";
+                finalStatus =
+                    $"{result.SuccessfulStepsCount}/4 version-record erases returned OKAY - the downgrade is not confirmed. " +
+                    "OKAY only means a command was executed, not that a record was cleared. " +
+                    $"Verify with 'fastboot oem dump-emmc oeminfo <file>'. Last output: {downgradeEvidence}";
             }
 
             downgradeDialog.UpdateOverallStatus(finalStatus);
-            downgradeDialog.ShowCloseButton(result.OverallSuccess);
+            downgradeDialog.ShowCloseButton(result.SuccessfulStepsCount == 4);
 
             await dialogTask;
         }
 
+        /// <summary>
+        /// D-15 / audit BB-19: ask the device which platform it is before choosing the rescue target
+        /// list. `getvar chipset` is the same read-only probe the CLI's `info`/`doctor` use, so this
+        /// adds no new protocol command. Any failure (no answer, rejected probe, timeout, an unknown
+        /// platform string) degrades to <see cref="RescueChipSource.ManualSelection"/>; it never aborts
+        /// the rescue flow, because a device that cannot name itself is exactly the case where the
+        /// operator must decide — and confirm.
+        /// </summary>
+        private async Task<RescueChipResolution> ResolveRescueChipAsync()
+        {
+            string? deviceChipset = null;
+            try
+            {
+                ProcessResult result = await _fastbootClient.QueryVariableAsync("chipset");
+                if (result.IsSuccess)
+                {
+                    deviceChipset = FastbootReadResponses.Variable(result, "chipset");
+                }
+            }
+            catch (Exception)
+            {
+                deviceChipset = null;
+            }
+
+            return RescueChipResolver.Resolve(deviceChipset, GetSelectedCpu());
+        }
+
         private async Task HandleRebootToUsbUpdate()
         {
+            // D-16: the reboot is the first step of the USB Update write sequence, so the same
+            // battery floor applies before it starts (nothing is lost by refusing here: the
+            // device stays in fastboot and the user can charge it).
+            if (!await EnsureBatteryAllowsWriteAsync("The USB Update reboot")) return;
+
             using var cancellationTokenSource = new CancellationTokenSource();
+            // R2 (audit 2026-11-15 §4): registered so closing the window cancels this operation and
+            // its fastboot child tree (see OperationCancellation) instead of leaving an orphan.
+            using var operationCancellationRegistration = OperationCancellation.Track(cancellationTokenSource);
             if (!UsbUpdateFile.HasFile)
             {
                 await ShowMessageBox("File Required", "Please select a Base UPDATE.APP file first.");
@@ -1840,11 +2295,47 @@ namespace Kirin_Tool
             string lockOutput = await _fastbootClient.OemCommandAsync("lock-state info");
             string fbLockState = ParseOemLine(lockOutput, "FB LockState:", "Unknown");
 
-            var rescuePlan = RescuePartitionPlan.ForChip(GetSelectedCpu());
+            // D-15 / audit BB-19: the rescue target list comes from the device platform when the device
+            // can name one; the CPU dropdown is only a fallback, and a fallback is confirmed by hand.
+            RescueChipResolution rescueTarget = await ResolveRescueChipAsync();
+            if (rescueTarget.Source == RescueChipSource.ManualSelection)
+            {
+                bool continueWithManualSelection = await _dialogService.ShowConfirmDialog(
+                    "Rescue targets: manual CPU selection",
+                    "The device did not report a platform this build knows (getvar chipset: "
+                    + rescueTarget.DeviceReportLabel + ").\n\n"
+                    + "The rescue plan therefore uses the CPU selected in the dropdown: "
+                    + rescueTarget.SourceLabel + " → "
+                    + string.Join(", ", RescuePartitionPlan.ForChip(rescueTarget.Chip).Select(entry => entry.Image))
+                    + ".\n\nThis is a manual selection, not something the device told us. Continue?",
+                    "Continue with manual selection",
+                    "Cancel");
+                if (continueWithManualSelection != true)
+                {
+                    return;
+                }
+            }
+
+            var rescuePlan = RescuePartitionPlan.ForChip(rescueTarget.Chip);
             var rescuePartitions = rescuePlan.Select(entry => entry.Image).ToList();
+
+            ApprovalAdmission? rescueAdmission = await RequestGuiApprovalAsync(ApprovalRequests.For(
+                "reboot-usb-update",
+                argv: new[] { "fastboot", "flash", "<rescue partitions>", UsbUpdateFile.FilePath, "getvar", "rescue_enter_recovery" },
+                targets: rescuePartitions.ToArray(),
+                touchesRedline: true));
+            if (rescueAdmission == null)
+            {
+                return;
+            }
             var partitionInfos = rescuePartitions.Select(p => new PartitionInfo { Name = p, Size = 0, FormattedSize = "" }).ToList();
             var progressDialog = new ProcessDialogUapp(partitionInfos, cancellationTokenSource);
-            progressDialog.Title = "Reboot to USB Update Progress";
+            // The provenance is part of the visible title, so the window never implies a device fact it
+            // does not have.
+            progressDialog.Title = "Reboot to USB Update Progress — rescue targets: " + rescueTarget.SourceLabel;
+            ProcessRunner.WriteDiagnostic("rescue",
+                "rescue targets: chip=" + rescueTarget.Chip + " source=" + rescueTarget.SourceLabel
+                + " device-report=" + rescueTarget.DeviceReportLabel);
 
             bool dialogClosed = false;
             progressDialog.RequestClose += (s, e) =>
@@ -1854,7 +2345,7 @@ namespace Kirin_Tool
             };
 
             bool isFbUnlocked = fbLockState.ToUpper().Contains("UNLOCKED");
-            Task dialogTask = null;
+            Task? dialogTask = null;
 
             if (isFbUnlocked)
             {
@@ -1863,27 +2354,14 @@ namespace Kirin_Tool
                 await _fastbootClient.RebootBootloaderAsync();
 
                 bool deviceReappeared = false;
-                try
+                for (int i = 0; i < 30; i++)
                 {
-                    for (int i = 0; i < 30; i++)
+                    await Task.Delay(1000);
+                    if (await _fastbootClient.IsDeviceConnected())
                     {
-                        await Task.Delay(1000, cancellationTokenSource.Token);
-                        if (await _fastbootClient.IsDeviceConnected())
-                        {
-                            deviceReappeared = true;
-                            break;
-                        }
+                        deviceReappeared = true;
+                        break;
                     }
-                }
-                catch (OperationCanceledException)
-                {
-                    progressDialog.SetOverallComplete(false, "Operation cancelled by user.");
-                    while (!dialogClosed)
-                    {
-                        await Task.Delay(100);
-                        if (dialogTask.IsCompleted) break;
-                    }
-                    return;
                 }
 
                 if (!deviceReappeared)
@@ -1904,11 +2382,16 @@ namespace Kirin_Tool
                 dialogTask ??= _dialogService.ShowNonModalDialog(progressDialog);
 
                 bool allSuccess = true;
-                string baseUpdatePath = UsbUpdateFile.FilePath;
+                string? baseUpdatePath = UsbUpdateFile.FilePath;
 
-                using (var updateApp = new UpdateApp(baseUpdatePath))
+                // Pre-op backup before the rescue write; best effort, never aborts.
+                await RunPreOpBackupAsync(rescuePartitions, "gui-rescue", progressDialog);
+
+                // Invariant: the rescue flow is only reachable with the USB Update package loaded;
+                // a null path would fail inside UpdateApp exactly as before the annotation work.
+                using (var updateApp = new UpdateApp(baseUpdatePath!))
                 {
-                    if (GetSelectedCpu() == ChipCapabilities.Kirin9000)
+                    if (rescueTarget.Chip == ChipCapabilities.Kirin9000)
                     {
                         var missing = rescuePartitions.Where(name => !updateApp.Partitions.Any(p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase))).ToHashSet();
                         if (missing.Count > 0)
@@ -1916,12 +2399,12 @@ namespace Kirin_Tool
                             for (int i = 0; i < rescuePartitions.Count; i++)
                                 if (missing.Contains(rescuePartitions[i])) progressDialog.CompletePartitionByIndex(i, false, "Not found in UPDATE.APP");
                             progressDialog.SetOverallComplete(false, "Experimental Kirin 9000: required recovery images missing; no images flashed.");
+                            await dialogTask;
                             return;
                         }
                     }
                     for (int i = 0; i < rescuePartitions.Count; i++)
                     {
-                        cancellationTokenSource.Token.ThrowIfCancellationRequested();
                         string pName = rescuePartitions[i];
                         var pInfo = updateApp.Partitions.FirstOrDefault(p => p.Name.Equals(pName, StringComparison.OrdinalIgnoreCase));
 
@@ -1932,16 +2415,22 @@ namespace Kirin_Tool
                             continue;
                         }
 
+                        // The redline check that used to live here is now the approval gate above:
+                        // the rescue partitions are declared as redline targets in the request, so a
+                        // decline stops the whole operation before any image is extracted.
                         progressDialog.UpdateCurrentPartitionByIndex(i, "Extracting...", 30);
                         string imgPath = Path.Combine(tempDir, $"{pName}.img");
                         await updateApp.ExtractPartition(pInfo, imgPath);
 
-                        cancellationTokenSource.Token.ThrowIfCancellationRequested();
                         progressDialog.UpdateCurrentPartitionByIndex(i, "Flashing...", 70);
                         string flashCmd = rescuePlan[i].Target;
 
-                        var flashResult = await _fastbootClient.FlashPartition(flashCmd, imgPath);
-                        if (flashResult.IsSuccess)
+                        var flashResult = await _deviceWriteOps.FlashRescuePartitionAsync(rescueAdmission.RequireTicket(), flashCmd, imgPath);
+                        // Exit code 0 alone is not proof: a write only counts when the
+                        // fastboot client printed OKAY for it.
+                        bool flashConfirmed = flashResult.IsSuccess &&
+                            (flashResult.Output ?? string.Empty).Contains("OKAY", StringComparison.OrdinalIgnoreCase);
+                        if (flashConfirmed)
                         {
                             progressDialog.CompletePartitionByIndex(i, true);
                         }
@@ -1956,38 +2445,45 @@ namespace Kirin_Tool
                 if (allSuccess)
                 {
                     progressDialog.UpdateCurrentOperation("Rebooting to USB Update mode...");
-                    await _fastbootClient.GetVarAsync("rescue_ugs_port");
-                    var finalResult = await _fastbootClient.GetVarAsync("rescue_enter_recovery");
+                    var finalResult = await _deviceWriteOps.EnterUsbUpdateModeAsync(rescueAdmission.RequireTicket());
 
-                    if (!string.IsNullOrEmpty(finalResult) && 
-                        (finalResult.ToUpper().Contains("OKAY") || 
-                         finalResult.ToUpper().Contains("SUCCESS") || 
-                         finalResult.Contains("This is sec phone!!") || 
-                         finalResult.Contains("start to hisuite")))
+                    // Rescue partitions were written, but entering USB Update mode is a separate
+                    // event. "This is sec phone!!" / "start to hisuite" are banners the loader
+                    // happens to print, so they count as corroborating evidence only: an error
+                    // token wins, and no OKAY/SUCCESS/banner at all is Unknown, never success.
+                    switch (ClassifyUsbUpdateModeEntry(finalResult))
                     {
-                        progressDialog.SetOverallComplete(true, "Rebooted to USB Update mode successfully!");
-                    }
-                    else
-                    {
-                        progressDialog.SetOverallComplete(false, $"Flash successful, but failed to enter USB Update mode.");
+                        case ModeEntryOutcome.Entered:
+                            CompleteGuiOperation(progressDialog, "gui-rescue", OperationOutcome.Verified,
+                                "Rescue partitions flashed and the loader confirmed the USB Update mode entry (OKAY/SUCCESS).");
+                            break;
+                        case ModeEntryOutcome.Failed:
+                            CompleteGuiOperation(progressDialog, "gui-rescue", OperationOutcome.Partial,
+                                "Rescue partitions flashed, but the loader refused the USB Update mode entry. " +
+                                $"Last output: {OutputTail(finalResult)}");
+                            break;
+                        default:
+                            CompleteGuiOperation(progressDialog, "gui-rescue", OperationOutcome.Partial,
+                                "Rescue partitions flashed, but the USB Update mode entry is NOT confirmed: the loader printed " +
+                                $"neither OKAY/SUCCESS nor an error. Last output: {OutputTail(finalResult)}");
+                            break;
                     }
                 }
                 else
                 {
-                    progressDialog.SetOverallComplete(false, "Failed to prepare or flash rescue partitions.");
+                    CompleteGuiOperation(progressDialog, "gui-rescue", OperationOutcome.Failed, "Failed to prepare or flash rescue partitions.");
                 }
             }
             catch (OperationCanceledException)
             {
-                progressDialog.SetOverallComplete(false, "Operation cancelled by user.");
+                CompleteGuiOperation(progressDialog, "gui-rescue", OperationOutcome.Cancelled, "Operation cancelled by user.");
             }
             catch (Exception ex)
             {
-                progressDialog.SetOverallComplete(false, $"Error: {ex.Message}");
+                CompleteGuiOperation(progressDialog, "gui-rescue", OperationOutcome.Failed, $"Error: {ex.Message}");
             }
             finally
             {
-                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
                 if (dialogTask != null)
                 {
                     while (!dialogClosed)
@@ -1996,6 +2492,8 @@ namespace Kirin_Tool
                         if (dialogTask.IsCompleted) break;
                     }
                 }
+
+                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
             }
         }
 
@@ -2014,18 +2512,198 @@ namespace Kirin_Tool
 
         private async Task HandleWriteSerialNumber()
         {
-            var newSn = (NewSerialInput.Text ?? string.Empty).Trim();
+            // Invariant: NewSerialInput is created by InitializeComponent() in the window ctor,
+            // so it exists before any UI handler (this one included) can run.
+            var newSn = (NewSerialInput!.Text ?? string.Empty).Trim();
             if (string.IsNullOrWhiteSpace(newSn))
             {
                 await ShowMessageBox("Input Error", "New Serial Number cannot be empty.");
                 return;
             }
 
-            var writeResult = await _fastbootClient.WriteNveVariable("SN", newSn);
+            // Show the current value next to the new one; a failed read must not be
+            // silently presented as the device's real serial number.
+            string currentSn;
+            try { currentSn = await _fastbootClient.ReadNveVariable("SN"); }
+            catch { currentSn = "(read failed)"; }
+
+            // Approval gate (redline + irreversible => the dialog demands the confirm phrase typed).
+            ApprovalAdmission? admission = await RequestGuiApprovalAsync(ApprovalRequests.For(
+                "write-sn",
+                argv: new[] { "fastboot", "getvar", "nve:SN@" + newSn },
+                targets: new[] { "nve:SN" },
+                summary: new[]
+                {
+                    "PERMANENTLY rewrites the NVE serial number (identity field); not recoverable without a verified backup",
+                    "current SN: " + currentSn,
+                    "new SN: " + newSn,
+                }));
+            if (admission == null)
+            {
+                await ShowMessageBox("Cancelled", "Serial number write aborted; nothing was changed.");
+                return;
+            }
+
+            var writeResult = await _deviceWriteOps.WriteSerialNumberAsync(admission.RequireTicket(), newSn);
+
+            // A zero exit code only means fastboot did not reject the command locally (audit
+            // F04/S18). Read the variable back through the same client the write went through:
+            // only an identical read-back may be reported as a success.
+            string? readBack = null;
+            string? readBackError = null;
+            try { readBack = await _fastbootClient.ReadNveVariable("SN"); }
+            catch (Exception ex) { readBackError = ex.Message; }
+
+            var snVerdict = NveWriteCheck.Compare(newSn, readBack, writeResult.IsSuccess, readBackError);
             await ShowMessageBox(
-                writeResult.IsSuccess ? "Success" : "Error",
-                writeResult.IsSuccess ? "Successfully rewrote the device's serial number!" : "Failed to rewrite the device's serial number!"
+                snVerdict.Verified ? "Success" : (writeResult.IsSuccess ? "Write Not Confirmed" : "Error"),
+                snVerdict.Verified
+                    ? $"Serial number written and read back from the device: {snVerdict.ReadBackDisplay}"
+                    : $"The serial number was NOT confirmed.\n\nRequested: {newSn}\nRead back:  {snVerdict.ReadBackDisplay}\n\n" +
+                      $"{snVerdict.Explain}\n\n" +
+                      (string.IsNullOrWhiteSpace(writeResult.Output) ? string.Empty : $"fastboot output: {writeResult.Output.Trim()}")
             );
+        }
+
+        private enum UnlockOutcome
+        {
+            Success,
+            Failed,
+            AlreadyUnlockedNoWrite,
+            Unknown
+        }
+
+        /// <summary>Three-state verdict for a single fastboot command's output.</summary>
+        private enum CommandOutcome
+        {
+            Succeeded,
+            Failed,
+            Unknown
+        }
+
+        private enum ModeEntryOutcome
+        {
+            Entered,
+            Failed,
+            Unknown
+        }
+
+        /// <summary>
+        /// Classifies one command's output. Failure wins over success (fastboot prints OKAY for
+        /// the commands it sent and still appends FAILED when the bootloader refuses), and an
+        /// output with neither token is Unknown - never a success.
+        /// Debt D-10: the token rules now live in <see cref="Services.Verdict.CommandOutput"/> so
+        /// they are line-anchored (a "(bootloader) not support: x" banner cannot create a
+        /// verdict) and so a reply read as two streams can keep OKAY/SUCCESS stdout-only.
+        /// </summary>
+        private static CommandOutcome ClassifyCommandOutput(string output) =>
+            ToOutcome(Services.Verdict.CommandOutput.Classify(output));
+
+        /// <summary>Same classifier, but the success token must come from stdout.</summary>
+        private static CommandOutcome ClassifyCommandResultOutput(Models.ProcessResult? result) =>
+            ToOutcome(Services.Verdict.CommandOutput.Classify(result));
+
+        private static CommandOutcome ToOutcome(Services.Verdict.CommandOutputVerdict verdict) => verdict switch
+        {
+            Services.Verdict.CommandOutputVerdict.Succeeded => CommandOutcome.Succeeded,
+            Services.Verdict.CommandOutputVerdict.Failed => CommandOutcome.Failed,
+            _ => CommandOutcome.Unknown,
+        };
+
+        /// <summary>
+        /// Classifies the rescue_enter_recovery read-back. Explicit OKAY/SUCCESS is the primary
+        /// evidence; the loader banners are only accepted when no error token is present and are
+        /// reported as such, and an unparsable reply stays Unknown.
+        /// </summary>
+        private static ModeEntryOutcome ClassifyUsbUpdateModeEntry(string output)
+        {
+            var verdict = ClassifyCommandOutput(output);
+            if (verdict == CommandOutcome.Failed) return ModeEntryOutcome.Failed;
+            if (verdict == CommandOutcome.Succeeded) return ModeEntryOutcome.Entered;
+
+            string text = output ?? string.Empty;
+            if (text.Contains("This is sec phone!!") || text.Contains("start to hisuite"))
+                return ModeEntryOutcome.Entered;
+
+            return ModeEntryOutcome.Unknown;
+        }
+
+        /// <summary>
+        /// Classifies "fastboot oem unlock" output. The temporary BootROM-injected loader
+        /// answers "already fastboot unlocked" without ever writing the userlock: nothing is
+        /// written, ro.boot.flash.locked stays 1 and the device is still locked after a
+        /// reboot. That answer must never be reported as a successful unlock.
+        /// </summary>
+        private static UnlockOutcome ClassifyUnlock(string output)
+        {
+            string lower = (output ?? string.Empty).ToLowerInvariant();
+
+            bool alreadyUnlocked = lower.Contains("already fastboot unlocked") ||
+                                   (lower.Contains("failed") && lower.Contains("already") && lower.Contains("unlocked")) ||
+                                   (lower.Contains("already") && lower.Contains("unlocked") && lower.Contains("remote"));
+            if (alreadyUnlocked) return UnlockOutcome.AlreadyUnlockedNoWrite;
+
+            // Failure wins over success: fastboot prints "OKAY" for every command it sent and
+            // still appends "FAILED" when the bootloader refuses the unlock. Reporting such a
+            // run as a success is the exact mis-reporting this classifier exists to prevent.
+            if (lower.Contains("error") || lower.Contains("failed")) return UnlockOutcome.Failed;
+
+            if (lower.Contains("the device will reboot and do factory reset") || lower.Contains("okay"))
+                return UnlockOutcome.Success;
+
+            return UnlockOutcome.Unknown;
+        }
+
+        private static string OutputTail(string output, int maxChars = 400)
+        {
+            string trimmed = (output ?? string.Empty).Trim();
+            if (trimmed.Length == 0) return "(the loader printed nothing)";
+            return trimmed.Length <= maxChars ? trimmed : "..." + trimmed.Substring(trimmed.Length - maxChars);
+        }
+
+        /// <summary>
+        /// Reports the classified unlock outcome. The classification and the fastboot exit
+        /// code must agree before anything is called a success.
+        /// </summary>
+        private async Task ShowUnlockOutcome(UnlockOutcome outcome, bool processSucceeded, string output)
+        {
+            switch (outcome)
+            {
+                case UnlockOutcome.AlreadyUnlockedNoWrite:
+                    await ShowMessageBox("No Write Performed",
+                        "The loader answered \"already fastboot unlocked\" (e.g. FAILED (remote: 'already fastboot unlocked')).\n\n" +
+                        "This reply comes from the temporary BootROM-injected loader. This unlock path never writes the userlock, so:\n" +
+                        "- no partition was written,\n" +
+                        "- nothing on the device changed,\n" +
+                        "- after a reboot the device is still locked (ro.boot.flash.locked stays 1).\n\n" +
+                        "The 'unlocked' line printed by 'fastboot oem get-bootinfo' is an artefact of that temporary loader, not a real unlock.\n\n" +
+                        "A real unlock needs a board-level (BD) bootloader or a patched fastboot build (route E).\n\n" +
+                        $"(fastboot exited successfully: {(processSucceeded ? "yes" : "no")})");
+                    break;
+
+                case UnlockOutcome.Success when processSucceeded:
+                    await ShowMessageBox("Success", "Your device's bootloader has been unlocked successfully!");
+                    break;
+
+                case UnlockOutcome.Success:
+                    await ShowMessageBox("Failed",
+                        "The loader printed an unlock message but fastboot did not exit successfully, so no unlock is confirmed.\n\n" +
+                        $"fastboot exit code was non-zero.\n\nLast output:\n{OutputTail(output)}");
+                    break;
+
+                case UnlockOutcome.Failed:
+                    await ShowMessageBox("Failed",
+                        "Failed to unlock the bootloader of your device.\n\n" +
+                        $"Last output:\n{OutputTail(output)}");
+                    break;
+
+                default:
+                    await ShowMessageBox("No Write Confirmed",
+                        "The unlock command printed neither OKAY nor ERROR, so this is treated as not written: no unlock is confirmed and " +
+                        "the device is expected to stay locked after a reboot.\n\n" +
+                        $"Last output:\n{OutputTail(output)}");
+                    break;
+            }
         }
 
         private async Task HandleUnlockBootloader()
@@ -2036,87 +2714,75 @@ namespace Kirin_Tool
                 return;
             }
 
+            ApprovalAdmission? admission = await RequestGuiApprovalAsync(ApprovalRequests.For(
+                "unlock-bootloader",
+                argv: new[] { "fastboot", "oem", "unlock" },
+                targets: new[] { "bootloader-lock-state", "arb" }));
+            if (admission == null) return;
+
             try
             {
                 string fullOutput = string.Empty;
-                bool alreadyUnlocked = false;
                 var outputLock = new object();
-                TaskCompletionSource<bool> alreadyUnlockedDetected = new TaskCompletionSource<bool>();
+                TaskCompletionSource<bool> alreadyUnlockedDetected =
+                    new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
                 var progress = new Progress<string>(output =>
                 {
                     lock (outputLock)
                     {
                         fullOutput = output;
-                        
-                        string lowerOutput = output.ToLower();
-                        
-                        if (!alreadyUnlocked && (lowerOutput.Contains("already fastboot unlocked") ||
-                                                 (lowerOutput.Contains("failed") && lowerOutput.Contains("already") && lowerOutput.Contains("unlocked")) ||
-                                                 (lowerOutput.Contains("already") && lowerOutput.Contains("unlocked") && lowerOutput.Contains("remote"))))
+
+                        if (ClassifyUnlock(output) == UnlockOutcome.AlreadyUnlockedNoWrite)
                         {
-                            alreadyUnlocked = true;
                             alreadyUnlockedDetected.TrySetResult(true);
                         }
                     }
                 });
 
-                using var unlockCts = new CancellationTokenSource();
-                var unlockTask = _fastbootClient.UnlockBootloaderAsync(progress, unlockCts.Token);
+                var unlockTask = _deviceWriteOps.UnlockBootloaderAsync(admission.RequireTicket(), progress);
 
-                var alreadyUnlockedTask = alreadyUnlockedDetected.Task;
-                var checkTask = await Task.WhenAny(unlockTask, Task.Delay(2000));
+                var firstCompleted = await Task.WhenAny(unlockTask, alreadyUnlockedDetected.Task, Task.Delay(2000));
+                bool outcomeKnown = firstCompleted == unlockTask || firstCompleted == alreadyUnlockedDetected.Task;
 
-                if (alreadyUnlockedTask.IsCompleted && alreadyUnlocked)
-                {
-                    unlockCts.Cancel();
-                    await ShowMessageBox("Already Unlocked", "The device's bootloader is already unlocked.");
-                    return;
-                }
-
-                if (checkTask != unlockTask)
+                if (!outcomeKnown)
                 {
                     var confirmResult = await _dialogService.ShowConfirmDialog("Action Needed", "Please press the POWER button on your device, then click 'I Pressed It'.", "I Pressed It", "Cancel");
 
                     if (confirmResult != true)
                     {
-                        unlockCts.Cancel();
-                        try { await unlockTask; } catch { }
                         return;
                     }
                 }
 
-                var unlockResult = await unlockTask;
-
-                string finalOutput = unlockResult.Output;
-                string lowerFinalOutput = finalOutput.ToLower();
-                
-                if (lowerFinalOutput.Contains("already fastboot unlocked") ||
-                    (lowerFinalOutput.Contains("failed") && lowerFinalOutput.Contains("already") && lowerFinalOutput.Contains("unlocked")) ||
-                    (lowerFinalOutput.Contains("already") && lowerFinalOutput.Contains("unlocked") && lowerFinalOutput.Contains("remote")))
+                (bool IsSuccess, string Output) unlockResult;
+                if (unlockTask.IsCompleted)
                 {
-                    await ShowMessageBox("Already Unlocked", "The device's bootloader is already unlocked.");
-                    return;
+                    unlockResult = await unlockTask;
                 }
-                
-                bool isSuccess = finalOutput.Contains("The device will reboot and do factory reset") ||
-                                finalOutput.ToUpper().Contains("OKAY");
-                
-                bool isFailure = finalOutput.ToUpper().Contains("ERROR") ||
-                               finalOutput.ToUpper().Contains("FAILED");
-
-                if (isSuccess)
+                else if (outcomeKnown)
                 {
-                    await ShowMessageBox("Success", "Your devices bootloader has been unlocked successfully!");
-                }
-                else if (isFailure)
-                {
-                    await ShowMessageBox("Failed", "Failed to unlock the bootloader of your device!");
+                    // The loader already refused the write; the process exits on its own.
+                    // Do not hang the UI if it does not.
+                    await Task.WhenAny(unlockTask, Task.Delay(5000));
+                    if (unlockTask.IsCompleted)
+                    {
+                        unlockResult = await unlockTask;
+                    }
+                    else
+                    {
+                        lock (outputLock)
+                        {
+                            unlockResult = (false, fullOutput);
+                        }
+                    }
                 }
                 else
                 {
-                    await ShowMessageBox("Completed", "Unlock process completed.");
+                    unlockResult = await unlockTask;
                 }
+
+                await ShowUnlockOutcome(ClassifyUnlock(unlockResult.Output), unlockResult.IsSuccess, unlockResult.Output);
             }
             catch (Exception ex)
             {
@@ -2147,6 +2813,38 @@ namespace Kirin_Tool
                     return;
                 }
 
+                // D-26: the write-protection SoC list lives in Services/SocWriteRequirements.cs
+                // (hisi980 is conditional on the fastflash loader, the rest are unconditional).
+                bool shouldDisableWp = SocWriteRequirements.RequiresWpOff(selectedCpu, UseFastFlashLoaderSwitch.IsChecked == true);
+
+                // This branch sends three irreversible loader commands straight at the oeminfo
+                // fields. It used to skip both the approval gate and the write-identity gate
+                // (audit 2026-11-15 round3 §3.1): the capability is the same redline one the
+                // flash path uses (oeminfo holds model/region/identity), so it asks for the same
+                // ticket and the DeviceWriteOps calls below run EnsureWritableIdentityAsync().
+                ApprovalAdmission? admission = await RequestGuiApprovalAsync(ApprovalRequests.For(
+                    "oeminfo-flash",
+                    argv: new[]
+                    {
+                        "fastboot", "oem", shouldDisableWp ? "oeminfoerase-disablewp" : "(write protection left untouched)",
+                        "oem", "oeminfowrite-KTModel@<model>", "oem", "oeminfowrite-KTVendor@<vendor>",
+                    },
+                    targets: new[] { "oeminfo" },
+                    summary: new[]
+                    {
+                        "writes the device model and region/vendor fields over the loader (oeminfowrite-KTModel / KTVendor)",
+                        shouldDisableWp
+                            ? "first removes the oeminfo write protection (oeminfoerase-disablewp)"
+                            : "the oeminfo write protection is left untouched on this CPU path",
+                        "oeminfo is a redline partition: its HMAC is keyed by device secrets and cannot be recomputed offline",
+                        "a wrong model/vendor cannot be undone by this tool - it needs a full package or the rescue path",
+                    }));
+                if (admission == null)
+                {
+                    await ShowMessageBox("Write Cancelled", "The oeminfo field write was cancelled at the approval gate; nothing was written.");
+                    return;
+                }
+
                 try
                 {
                     var progressDialog = new ProgressDialog(new ObservableCollection<ProgressItemViewModel>(new[]
@@ -2157,32 +2855,49 @@ namespace Kirin_Tool
 
                     var dialogTask = _dialogService.ShowDialog(progressDialog);
 
-                    bool shouldDisableWp = (selectedCpu == "hisi980" && UseFastFlashLoaderSwitch.IsChecked == true) ||
-                                           selectedCpu == "hisi810" ||
-                                           selectedCpu == "hisi820" ||
-                                           selectedCpu == "hisi985" ||
-                                           selectedCpu == "hisi990";
+                    // One ticket for this operation: it is bound to 'oeminfo-flash' and the ops
+                    // below refuse to run without it (compiler-enforced, not a review habit).
+                    WriteTicket ticket = admission.RequireTicket();
                     if (shouldDisableWp)
                     {
                         progressDialog.UpdateOverallStatus("Disabling write protection...");
-                        await _fastbootClient.OemCommandAsync("oeminfoerase-disablewp");
+                        string writeProtectionOutput = await _deviceWriteOps.OemInfoEraseWriteProtectionAsync(ticket);
+
+                        // S19 (audit 2026-11-15 round5 §3): this answer used to be dropped on the
+                        // floor, so a refused write-protection removal still ran on into the two
+                        // field writes and was never named anywhere the operator could see it.
+                        // A field write into a region that is still protected cannot be verified,
+                        // so anything but an explicit OKAY stops here with nothing written.
+                        CommandOutcome writeProtectionOutcome = ClassifyCommandOutput(writeProtectionOutput);
+                        if (writeProtectionOutcome != CommandOutcome.Succeeded)
+                        {
+                            progressDialog.ProgressItems[0].StatusText = "Failed";
+                            progressDialog.ProgressItems[1].StatusText = "Skipped";
+                            progressDialog.UpdateOverallStatus(writeProtectionOutcome == CommandOutcome.Unknown
+                                ? $"Write protection was not confirmed removed: the loader printed neither OKAY nor ERROR, so the model/vendor writes were not attempted. Last output: {OutputTail(writeProtectionOutput)}"
+                                : $"Failed to remove the oeminfo write protection, so the model/vendor writes were not attempted. Last output: {OutputTail(writeProtectionOutput)}");
+                            progressDialog.ShowCloseButton(false, "Write Failed");
+                            await dialogTask;
+                            return;
+                        }
                     }
 
                     progressDialog.UpdateOverallStatus($"Writing model: {model}...");
                     progressDialog.ProgressItems[0].StatusText = "Writing...";
                     progressDialog.ProgressItems[0].ProgressValue = 50;
 
-                    var modelResult = await _fastbootClient.OemCommandAsync($"oeminfowrite-KTModel@{model}");
-                    bool modelSuccess = !string.IsNullOrEmpty(modelResult) &&
-                                        !modelResult.ToUpper().Contains("FAIL") &&
-                                        !modelResult.ToUpper().Contains("ERROR");
+                    var modelResult = await _deviceWriteOps.OemInfoWriteFieldAsync(ticket, "KTModel", model);
+                    var modelOutcome = ClassifyCommandOutput(modelResult);
+                    bool modelSuccess = modelOutcome == CommandOutcome.Succeeded;
 
-                    progressDialog.ProgressItems[0].StatusText = modelSuccess ? "Done" : "Failed";
+                    progressDialog.ProgressItems[0].StatusText = modelSuccess ? "Done" : (modelOutcome == CommandOutcome.Unknown ? "Unconfirmed" : "Failed");
                     progressDialog.ProgressItems[0].ProgressValue = modelSuccess ? 100 : 0;
 
                     if (!modelSuccess)
                     {
-                        progressDialog.UpdateOverallStatus($"Failed to write model: {modelResult}");
+                        progressDialog.UpdateOverallStatus(modelOutcome == CommandOutcome.Unknown
+                            ? $"Model write not confirmed: the loader printed neither OKAY nor ERROR. Last output: {OutputTail(modelResult)}"
+                            : $"Failed to write model. Last output: {OutputTail(modelResult)}");
                         progressDialog.ShowCloseButton(false, "Write Failed");
                         await dialogTask;
                         return;
@@ -2192,22 +2907,23 @@ namespace Kirin_Tool
                     progressDialog.ProgressItems[1].StatusText = "Writing...";
                     progressDialog.ProgressItems[1].ProgressValue = 50;
 
-                    var vendorResult = await _fastbootClient.OemCommandAsync($"oeminfowrite-KTVendor@{vendor}");
-                    bool vendorSuccess = !string.IsNullOrEmpty(vendorResult) &&
-                                         !vendorResult.ToUpper().Contains("FAIL") &&
-                                         !vendorResult.ToUpper().Contains("ERROR");
+                    var vendorResult = await _deviceWriteOps.OemInfoWriteFieldAsync(ticket, "KTVendor", vendor);
+                    var vendorOutcome = ClassifyCommandOutput(vendorResult);
+                    bool vendorSuccess = vendorOutcome == CommandOutcome.Succeeded;
 
-                    progressDialog.ProgressItems[1].StatusText = vendorSuccess ? "Done" : "Failed";
+                    progressDialog.ProgressItems[1].StatusText = vendorSuccess ? "Done" : (vendorOutcome == CommandOutcome.Unknown ? "Unconfirmed" : "Failed");
                     progressDialog.ProgressItems[1].ProgressValue = vendorSuccess ? 100 : 0;
 
                     if (modelSuccess && vendorSuccess)
                     {
-                        progressDialog.UpdateOverallStatus("Successfully wrote model and vendor to device!");
+                        progressDialog.UpdateOverallStatus("Both oeminfowrite commands (model, vendor) returned OKAY.");
                         progressDialog.ShowCloseButton(true, "Write Complete");
                     }
                     else
                     {
-                        progressDialog.UpdateOverallStatus($"Failed to write vendor: {vendorResult}");
+                        progressDialog.UpdateOverallStatus(vendorOutcome == CommandOutcome.Unknown
+                            ? $"Vendor write not confirmed (model write returned OKAY): the loader printed neither OKAY nor ERROR. Last output: {OutputTail(vendorResult)}"
+                            : $"Failed to write vendor (model write returned OKAY). Last output: {OutputTail(vendorResult)}");
                         progressDialog.ShowCloseButton(false, "Write Failed");
                     }
 
@@ -2262,7 +2978,7 @@ namespace Kirin_Tool
                     return;
                 }
 
-                progressDialog.UpdateOverallStatus("Conversion successful! Press OK to select a save location.");
+                progressDialog.UpdateOverallStatus("OEMInfo conversion finished. Press OK to select a save location (conversion only - nothing has been written to the device).");
                 progressDialog.ProgressItems[0].StatusText = "Done";
                 progressDialog.ProgressItems[0].ProgressValue = 100;
                 progressDialog.ShowCloseButton(true, "Conversion Complete");
@@ -2271,24 +2987,32 @@ namespace Kirin_Tool
                 var savePath = await _dialogService.ShowSaveFileDialog("Save Converted OEMInfo File", $"converted-oeminfo-{model}.img");
                 if (!string.IsNullOrWhiteSpace(savePath))
                 {
-                    await File.WriteAllBytesAsync(savePath, result.ConvertedData);
+                    // Invariant: this branch runs only after the IsSuccess gate above, and
+                    // ConvertOemInfo assigns ConvertedData exactly when IsSuccess=true.
+                    await File.WriteAllBytesAsync(savePath, result.ConvertedData!);
 
-                    if (result.PulledFromDevice)
+                    // Conversion and device write are two separate outcomes and are reported as
+                    // such: a finished conversion says nothing about the oeminfo partition.
+                    string conversionReport =
+                        $"Conversion: succeeded - the converted image was written to:\n{savePath}\n\n" +
+                        "Device write: none performed.";
+
+                    bool writeRequested = result.PulledFromDevice &&
+                        await _dialogService.ShowConfirmDialog("Flash Back to Device?", "The OEMInfo conversion finished and the converted image was saved.\n\nDo you want to flash the converted OEMInfo back to the device now?", "Yes, Flash", "Cancel") == true;
+
+                    if (!writeRequested)
                     {
-                        var flashResult = await _dialogService.ShowConfirmDialog("Flash Back to Device?", "OEMInfo conversion completed successfully!\n\nDo you want to flash the converted OEMInfo back to the device?", "Yes, Flash", "Cancel");
-
-                        if (flashResult == true)
-                        {
-                            await FlashOemInfoToDevice(savePath);
-                        }
-                        else
-                        {
-                            await ShowMessageBox("Success", $"Converted OEMInfo saved to:\n{savePath}");
-                        }
+                        await ShowMessageBox("Conversion Complete / No Write", conversionReport);
                     }
                     else
                     {
-                        await ShowMessageBox("Success", $"Converted OEMInfo saved to:\n{savePath}");
+                        await HandleOemInfoFlash(savePath);
+                        if (!_lastOemInfoFlash.WriteSucceeded)
+                        {
+                            await ShowMessageBox("Conversion Complete / Write Not Confirmed",
+                                conversionReport.Replace("Device write: none performed.", "Device write: not confirmed.") +
+                                $"\n\n{_lastOemInfoFlash.Detail}");
+                        }
                     }
                 }
             }
@@ -2302,8 +3026,35 @@ namespace Kirin_Tool
             }
         }
 
-        private async Task FlashOemInfoToDevice(string filePath)
+        /// <summary>Outcome of the most recent oeminfo flash, reported by the convert dialog.</summary>
+        private (bool WriteSucceeded, string Detail) _lastOemInfoFlash = (false, "no oeminfo write was attempted");
+
+        /// <summary>
+        /// oeminfo-flash — the GUI face of capability 'oeminfo-flash' (Services/Capabilities/
+        /// CapabilityRegistry.cs). Converting an OEMINFO image is a host-side file operation; the
+        /// device write is a redline, irreversible operation, so it asks the same approval gate and
+        /// calls the same DeviceWriteOps method as the CLI command and the MCP tool (D-01).
+        /// </summary>
+        private async Task HandleOemInfoFlash(string filePath)
         {
+            _lastOemInfoFlash = (false, "no oeminfo write was attempted");
+
+            ApprovalAdmission? admission = await RequestGuiApprovalAsync(ApprovalRequests.For(
+                "oeminfo-flash",
+                argv: new[] { "fastboot", "flash", "oeminfo", filePath },
+                targets: new[] { "oeminfo" },
+                summary: new[]
+                {
+                    "writes the converted image into the oeminfo partition (model / region / identity fields)",
+                    "oeminfo is a redline partition: its HMAC is keyed by device secrets and cannot be recomputed offline",
+                    "a wrong image cannot be undone by this tool - it needs a full package or the rescue path",
+                }));
+            if (admission == null)
+            {
+                _lastOemInfoFlash = (false, "The oeminfo write was cancelled at the approval gate; nothing was written.");
+                return;
+            }
+
             try
             {
                 var progressDialog = new ProgressDialog(new ObservableCollection<ProgressItemViewModel>
@@ -2317,47 +3068,69 @@ namespace Kirin_Tool
                 progressDialog.ProgressItems[0].StatusText = "Flashing";
                 progressDialog.ProgressItems[0].ProgressValue = 50;
 
-                var flashResult = await _oemInfoService.FlashConvertedOemInfo(filePath);
+                // The ticket comes from the gate above: there is no other way into this write.
+                var flashResult = await _deviceWriteOps.FlashOemInfoAsync(admission.RequireTicket(), filePath);
 
+                // Success needs the process exit code AND an explicit OKAY token. Exit code 0
+                // without OKAY is Unknown: fastboot accepted the command, the write is unproven.
                 if (flashResult.IsSuccess && flashResult.Output.ToUpper().Contains("OKAY"))
                 {
-                    progressDialog.UpdateOverallStatus("OEMInfo flashed successfully!");
+                    progressDialog.UpdateOverallStatus("Flash oeminfo returned OKAY (write confirmed by fastboot).");
                     progressDialog.ProgressItems[0].StatusText = "Done";
                     progressDialog.ProgressItems[0].ProgressValue = 100;
-                    progressDialog.ShowCloseButton(true, "Flash Complete");
-                }
-                else
-                {
-                    progressDialog.UpdateOverallStatus("Failed to flash OEMInfo to device.");
-                    progressDialog.ProgressItems[0].StatusText = "Failed";
-                    progressDialog.ProgressItems[0].ProgressValue = 0;
-                    progressDialog.ShowCloseButton(false, "Flash Failed");
+                    progressDialog.ShowCloseButton(true, "Write Complete");
+                    await dialogTask;
+                    _lastOemInfoFlash = (true, "flash oeminfo returned OKAY (exit code 0).");
+                    return;
                 }
 
+                string detail = flashResult.IsSuccess
+                    ? $"The flash command exited 0 but printed no OKAY, so the write is not confirmed.\nLast output:\n{OutputTail(flashResult.Output)}"
+                    : $"The flash command failed (exit code {flashResult.ExitCode}).\nLast output:\n{OutputTail(flashResult.Output)}";
+
+                progressDialog.UpdateOverallStatus(flashResult.IsSuccess
+                    ? "OEMInfo write not confirmed: the loader printed no OKAY."
+                    : "Failed to flash OEMInfo to device.");
+                progressDialog.ProgressItems[0].StatusText = flashResult.IsSuccess ? "Unconfirmed" : "Failed";
+                progressDialog.ProgressItems[0].ProgressValue = 0;
+                progressDialog.ShowCloseButton(false, "Write Not Confirmed");
+
                 await dialogTask;
+                _lastOemInfoFlash = (false, detail);
             }
             catch (Exception ex)
             {
                 await ShowMessageBox("Flash Error", $"Error flashing OEMInfo: {ex.Message}");
+                _lastOemInfoFlash = (false, $"The flash raised an error: {ex.Message}");
             }
         }
 
         private async void BrowseOemInfoFile_Click(object sender, RoutedEventArgs e)
         {
-            var fileResult = await _dialogService.ShowOpenFileDialog("Select OEMInfo File", new List<string> { "img", "*" });
-            if (!string.IsNullOrWhiteSpace(fileResult))
+            try
             {
-                TxtOemInfoFile.Text = fileResult;
+                var fileResult = await _dialogService.ShowOpenFileDialog("Select OEMInfo File", new List<string> { "img", "*" });
+                if (!string.IsNullOrWhiteSpace(fileResult))
+                {
+                    TxtOemInfoFile.Text = fileResult;
+                    UserSettings.OemInfoFile = fileResult;
+                }
+            }
+            catch (Exception ex)
+            {
+                // async void: an unhandled exception here kills the process.
+                ProcessRunner.WriteDiagnostic("BrowseOemInfoFile_Click", ex.ToString());
+                await ShowMessageBox("File Picker Error", ex.Message);
             }
         }
 
-        private void TogLivePull_Toggled(object sender, RoutedEventArgs e)
+        private void TogLivePull_Toggled(object? sender, RoutedEventArgs e)
         {
             FileSelectionPanel.IsEnabled = !(TogLivePull.IsChecked == true);
             if (TogLivePull.IsChecked == true) TxtOemInfoFile.Text = "";
         }
 
-        private void CpuComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        private void CpuComboBox_SelectionChanged(object? sender, SelectionChangedEventArgs e)
         {
             UpdateOemInfoUI();
             UpdateSecurityUI();
@@ -2403,7 +3176,14 @@ namespace Kirin_Tool
 
         private string GetSelectedCpu()
         {
-            string content = (CpuComboBox.SelectedItem as ComboBoxItem)?.Content?.ToString();
+            // The Tag carries the canonical chip id (see CpuComboBox items).
+            if ((CpuComboBox.SelectedItem as ComboBoxItem)?.Tag is string tag &&
+                !string.IsNullOrEmpty(tag) && tag != "none")
+            {
+                return tag;
+            }
+
+            string? content = (CpuComboBox.SelectedItem as ComboBoxItem)?.Content?.ToString();
             if (!string.IsNullOrEmpty(content) && content.Contains('('))
             {
                 int start = content.IndexOf('(') + 1;
@@ -2449,14 +3229,28 @@ namespace Kirin_Tool
                 "PreloadUpdate" => PreloadUpdateFile,
                 "SwTpUpdate" => SwTpUpdateFile,
                 "UsbUpdate" => UsbUpdateFile,
-                _ => null
+                // Invariant: every caller passes one of the nine x:Name tags above (button.Tag
+                // is set in the AXAML); the default arm is therefore unreachable, `!` keeps the
+                // pre-existing behaviour (NRE on a programming error) instead of rippling `?`.
+                _ => null!
             };
         }
 
-        public event PropertyChangedEventHandler PropertyChanged;
+        // CLR (non-AvaloniaProperty) properties notify through INotifyPropertyChanged. AvaloniaObject already
+        // declares a typed PropertyChanged (AvaloniaPropertyChangedEventArgs) and implements INPC explicitly,
+        // so this is the interface implementation again - not a public event shadowing the base one. Bindings
+        // resolve it through the interface; `x.PropertyChanged` keeps meaning Avalonia's typed event.
+        private PropertyChangedEventHandler? _inpcPropertyChanged;
+
+        event PropertyChangedEventHandler? INotifyPropertyChanged.PropertyChanged
+        {
+            add => _inpcPropertyChanged += value;
+            remove => _inpcPropertyChanged -= value;
+        }
+
         protected virtual void OnPropertyChanged(string propertyName)
         {
-            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+            _inpcPropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
         }
 
         private void HelpButton_Click(object sender, RoutedEventArgs e)
@@ -2587,6 +3381,9 @@ namespace Kirin_Tool
             {
                 DeviceInfoExpander.IsExpanded = true;
             }
+
+            // Read-only, warning-only battery hint (see ChipCapabilities partial).
+            await RefreshBatteryBannerAsync();
         }
 
         private string ParseOemLine(string output, string key, string fallback)
@@ -2611,11 +3408,7 @@ namespace Kirin_Tool
 
             var line = output.Split('\n', '\r')
                              .Select(l => l.Trim())
-                             .FirstOrDefault(l => l.Contains(":") &&
-                                 !l.StartsWith("finished", StringComparison.OrdinalIgnoreCase) &&
-                                 !l.StartsWith("OKAY", StringComparison.OrdinalIgnoreCase) &&
-                                 !l.StartsWith("FAILED", StringComparison.OrdinalIgnoreCase) &&
-                                 !l.StartsWith("ERROR", StringComparison.OrdinalIgnoreCase));
+                             .FirstOrDefault(l => l.Contains(":") && !l.StartsWith("finished") && !l.StartsWith("OKAY"));
                              
             if (line != null)
             {
@@ -2628,21 +3421,35 @@ namespace Kirin_Tool
 
         private async void RebootDevice_Click(object sender, RoutedEventArgs e)
         {
-            if (!await AllowChipOperationAsync("reboot")) return;
-            if (!await _fastbootClient.IsDeviceConnected())
+            try
             {
-                await ShowMessageBox("Device Not Found", "No device detected in fastboot mode. Please connect your device and try again.");
-                return;
-            }
+                if (!await AllowChipOperationAsync("reboot")) return;
+                if (!await _fastbootClient.IsDeviceConnected())
+                {
+                    await ShowMessageBox("Device Not Found", "No device detected in fastboot mode. Please connect your device and try again.");
+                    return;
+                }
 
-            var result = await _fastbootClient.RebootAsync();
-            if (result.IsSuccess)
-            {
-                await ShowMessageBox("Success", "Rebooted successfully!");
+                ApprovalAdmission? admission = await RequestGuiApprovalAsync(ApprovalRequests.For(
+                    "reboot",
+                    argv: new[] { "fastboot", "reboot" }));
+                if (admission == null) return;
+
+                var result = await _deviceWriteOps.RebootAsync(admission.RequireTicket());
+                if (result.IsSuccess)
+                {
+                    await ShowMessageBox("Success", "Rebooted successfully!");
+                }
+                else
+                {
+                    await ShowMessageBox("Error", $"Failed to reboot device: {result.Output}");
+                }
             }
-            else
+            catch (Exception ex)
             {
-                await ShowMessageBox("Error", $"Failed to reboot device: {result.Output}");
+                // async void: an unhandled exception here kills the process.
+                ProcessRunner.WriteDiagnostic("RebootDevice_Click", ex.ToString());
+                await ShowMessageBox("Error", $"Reboot failed: {ex.Message}");
             }
         }
     }

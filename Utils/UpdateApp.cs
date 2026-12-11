@@ -81,10 +81,8 @@ namespace Kirin_Tool.Utils
 
             long currentPosition = 0;
 
-            const byte magicByte0 = 0x55;
-            const byte magicByte1 = 0xAA;
-            const byte magicByte2 = 0x5A;
-            const byte magicByte3 = 0xA5;
+            // D-27: the entry marker lives in Utils/UpdateAppFormat so the strict parser and the
+            // USB-update extractor cannot drift apart (one marker, one alias table).
             const int scanBufferSize = 1024 * 1024;
             var scanBuffer = new byte[scanBufferSize + 4];
 
@@ -101,8 +99,7 @@ namespace Kirin_Tool.Utils
 
                 for (int i = 0; i <= bytesRead - 4; i++)
                 {
-                    if (scanBuffer[i] != magicByte0 || scanBuffer[i + 1] != magicByte1 ||
-                        scanBuffer[i + 2] != magicByte2 || scanBuffer[i + 3] != magicByte3)
+                    if (!UpdateAppFormat.IsHeaderMagic(scanBuffer.AsSpan(i, UpdateAppFormat.HeaderMagicLength)))
                     {
                         continue;
                     }
@@ -127,7 +124,7 @@ namespace Kirin_Tool.Utils
 
         }
 
-        private PartitionInfo ReadPartition(long startPosition)
+        private PartitionInfo? ReadPartition(long startPosition)
         {
             try
             {
@@ -171,7 +168,9 @@ namespace Kirin_Tool.Utils
                 }
                 else _fileStream.Seek(alignment, SeekOrigin.Current);
 
-                if (_strict && (string.IsNullOrWhiteSpace(type) || type.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '_' && c != '-' && c != '.') || type == "." || type == ".."))
+                // One whitelist for both parsers (Utils/PartitionNames.cs): the loose USB-update
+                // extractor used to concatenate this name into a path with no check at all.
+                if (_strict && !PartitionNames.IsSafe(type))
                     throw new InvalidDataException("Invalid partition name in UPDATE.APP.");
                 string partitionName = _isUsbMode ? type : GetPartitionName(type);
                 if (string.IsNullOrWhiteSpace(partitionName)) partitionName = "UNKNOWN";
@@ -200,7 +199,7 @@ namespace Kirin_Tool.Utils
 
         private long FileLengthRemaining(long offset) => _fileStream.Length - offset;
 
-        private PartitionInfo InvalidEntry(string message)
+        private PartitionInfo? InvalidEntry(string message)
         {
             if (_strict) throw new InvalidDataException(message);
             return null;
@@ -226,24 +225,9 @@ namespace Kirin_Tool.Utils
             return Encoding.ASCII.GetString(bytes.ToArray());
         }
 
-        private string GetPartitionName(string rawName)
-        {
-            if (string.IsNullOrWhiteSpace(rawName))
-                return "UNKNOWN";
-
-            string name = rawName.ToLowerInvariant().Trim();
-
-            return name switch
-            {
-                "hisiufs_gpt" => "ptable",
-                "efi" => "ptable",
-                "ufsfw" => "ufs_fw",
-                "erecovery_ramdis" => "erecovery_ramdisk",
-                "recovery_ramdis" => "recovery_ramdisk",
-                "vbmeta_hw_produc" => "vbmeta_hw_product",
-                _ => name
-            };
-        }
+        // D-27: the alias table is UpdateAppFormat.PartitionAliases; this parser used to carry
+        // its own copy (Cli/Commands/OtaFlashRunner carried a third). Behaviour is unchanged.
+        private string GetPartitionName(string rawName) => UpdateAppFormat.PartitionName(rawName);
 
         public async Task ExtractPartition(PartitionInfo partition, string outputPath)
         {
