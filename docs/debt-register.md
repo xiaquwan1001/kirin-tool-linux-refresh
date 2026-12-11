@@ -160,9 +160,13 @@ r7 三批并行清偿（每条一个 commit，只改判据/面，不改 wire 命
   声明大小取自新增的只读 `getvar partition-size:<name>`（不支持就记 `SizeChecked=false`，不静默跳过），
   规则在 `Services/Verdict/DumpVerdict.cs`（`file-missing` / `loader-reported-failure` / `file-truncated` /
   `file-padded` / `file-written`）；`DumpPartitionAsync` 两个 verb 共用；断言 `tests/VcomPromptUi`。
-- **D-10 → fixed-in-2.4.25**：命令输出判据从子串改成**行首 token**（`Services/Verdict/CommandOutput.cs`）：
-  失败 token 两个流都查且失败优先，成功 token 只认 **stdout** 行首（`OKAY [ …]` / `SUCCESS`），其余 `Unknown`。
-  `ProcessResult` 新增 `StandardOutput`/`ErrorOutput`（`Output` 合并串保留以兼容），`ProcessRunner` 填两个流。
+- **D-10 → fixed-in-2.4.25，判据在 2.4.27 修正（2026-11-27）**：命令输出判据从子串改成 **token 锚定**
+  （`Services/Verdict/CommandOutput.cs`）：失败 token 两个流都查、行首锚定/显式短语且失败优先；
+  成功 token（`OKAY [ …]` / `SUCCESS`）**行尾**锚定、**两个流都认**——真 `fastboot` 把 OKAY 写 stderr
+  （`fastboot-src/src/engine.c:126,261`），且 `erase`/`flash` 的行是 `Erasing 'frp'   OKAY [  0.005s]`，
+  行首判据会把真成功判成 `Unknown`（上游 PR #6 关闭理由）。其余 `Unknown`。
+  `ProcessResult` 新增 `StandardOutput`/`ErrorOutput`（`Output` 合并串保留以兼容），`ProcessRunner` 填两个流；
+  真实输出夹具 12 条在 `tests/CommandOutcomes`，`tests/VcomPromptUi` 同步改预期。
 - **D-11 → fixed-in-2.4.25**：oeminfo 转换 0 命中不再是成功。`OemInfoEditor.EditEntriesDetailed` 回传
   「改写条目数」，`EditEntries` 保留 `byte[]` 签名；`OemInfoService` 对 0 命中出
   `conversion:no-entry-rewritten` 并不再交出 `ConvertedData`；断言 `tests/OpLogging`。
@@ -231,7 +235,7 @@ r7 三批并行清偿（每条一个 commit，只改判据/面，不改 wire 命
 | D-07 | P11 / P12 / P13 / H32 | 找不到随包 fastboot 时**静默**回落到 `/usr/bin/fastboot` → PATH（Google platform-tools 对华为临时 loader 的 `getvar` 全面失败）；`doctor` 的 `ok` 只判「找到 && 能跑」，不判血统 | **fixed-in-2.4.26** | `Services/FastbootClient.cs:78-86`（回落后无警告）；`Cli/Commands/ReadCommands.cs:191`（`ok = fastbootPath != null && fastbootVersion != null`）、`:143-156`（有 per-check 表，无 parity 探针）。**误判后果**：AI 按 `ok:true` 认为环境健康，随后所有读都失败并被归因到「连接问题」 |
 | D-08 | F17 / F18 | `doctor` 的 `ok` 与 `info` 的「连上但一无所知」语义仍未区分 | **fixed-in-2.4.26** | `Cli/Commands/ReadCommands.cs:191`、`:27-36`（`connected` 为真即 exit 0，变量可全空） |
 | D-09 | F09 / S22 | dump 成功判据仍是「文件存在且 >0 字节」，没有与 header 声明大小/分区大小比对 | **fixed-in-2.4.25** | `Services/Verdict/DumpVerdict.cs`（纯函数，三态 + `file-truncated`/`file-padded`/`SizeChecked`）；`DumpPartitionAsync` 先只读 `getvar partition-size:<name>` 取声明大小（不支持 ⇒ unknown，不静默跳过），两个 verb 共用同一判据；`tests/VcomPromptUi` 9 条断言 |
-| D-10 | F12 / P27 | `ClassifyCommandOutput` 仍按子串判 OKAY/SUCCESS 与 FAIL/ERROR，且匹配的是 stdout+stderr 混流 | **fixed-in-2.4.25** | `Services/Verdict/CommandOutput.cs`：失败 token 行首锚定/显式短语、两个流都查且失败优先；成功 token 只认 **stdout** 行首。`Models/ProcessResult.cs` 新增 `StandardOutput`/`ErrorOutput`（`Output` 合并串保留），`Utils/ProcessRunner.cs` 填两流；GUI 委托新判据；`tests/VcomPromptUi` 7 条断言 |
+| D-10 | F12 / P27 | `ClassifyCommandOutput` 仍按子串判 OKAY/SUCCESS 与 FAIL/ERROR，且匹配的是 stdout+stderr 混流 | **fixed-in-2.4.25（判据于 2.4.27 修正）** | `Services/Verdict/CommandOutput.cs`：失败 token 行首锚定/显式短语、两个流都查且失败优先；成功 token **行尾**锚定且**两个流都认**（真 `fastboot` 的 OKAY 在 stderr，`erase`/`flash` 行尾才是 OKAY）。`Models/ProcessResult.cs` 新增 `StandardOutput`/`ErrorOutput`（`Output` 合并串保留），`Utils/ProcessRunner.cs` 填两流；GUI 委托新判据；`tests/CommandOutcomes` 12 条真实输出夹具 + `tests/VcomPromptUi` 7 条断言 |
 | D-11 | F05 | oeminfo 转换「没有任何块命中」时仍 `IsSuccess=true` | **fixed-in-2.4.25** | `OemInfoEditor.EditEntriesDetailed` 回传 `ModelEntriesRewritten`/`RegionEntriesRewritten`（`EditEntries` 签名与有效输入的字节都不变）；`OemInfoService` 对 0 命中出 `conversion:no-entry-rewritten`、不交 `ConvertedData`；`tests/OpLogging` 5 条断言 |
 
 ### 2.2 会让 AI 发起本不该发起的动作（可达性 / 闸门缝隙）
@@ -372,7 +376,7 @@ B1 = 副作用在 CLI/MCP 完全不可达。E 之后写能力三面齐备，但�
 | P05 / P06 | 只认 `/dev/ttyUSB*`、`ttyACM*`、`ttyGS*`，接口匹配只认 `ff/13/23` | 描述符一变 → 「未找到端口」，被读成设备没进模式 | open |
 | P08 | 静态读 udev 文本判「权限已覆盖」 | `TAG+="uaccess"` 在 SSH/无桌面会话无效 → 报「规则齐全」但 `open` 失败 | fixed-in-3.1.0（D-22：规则文本 + 会话上下文两段结论 + 提示） |
 | P21 | MCP 协议版本固定 | 新客户端协商行为未定义 → 工具「没出现」被读成服务没起 | open（D-21） |
-| P27 | 依赖英文前缀 `(bootloader)`/`OKAY`/`FAILED` | loader 改语言/加前缀 → 结论退化 Unknown，看起来像「设备异常」 | fixed-in-2.4.25（D-10：行首 token + 失败优先，Unknown 有明确文案） |
+| P27 | 依赖英文前缀 `(bootloader)`/`OKAY`/`FAILED` | loader 改语言/加前缀 → 结论退化 Unknown，看起来像「设备异常」 | fixed-in-2.4.25（D-10：token 锚定 + 失败优先，Unknown 有明确文案；2.4.27 把成功 token 改成行尾 + 双流，避免真 fastboot 的 stderr OKAY 被判成 Unknown） |
 | P04 | Linux 与 Windows 是同一协议的两套传输实现 | Linux 侧行为差异无法用 Windows 结果背书 | open（无对照测试） |
 
 ---

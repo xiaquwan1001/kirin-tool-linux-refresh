@@ -58,9 +58,12 @@ nice for, how to use it). If the two ever disagree, this repository is the sourc
 
 ## What this line changes vs upstream
 
-Baseline = the inherited Avalonia port of upstream v2.4.2/v2.4.8, as taken over. Everything below is
-added or changed afterwards; the exhaustive per-release list is in
-[docs/refresh-changelog.md](docs/refresh-changelog.md).
+Baseline = the inherited Avalonia port of upstream v2.4.2/v2.4.8, as taken over, **plus** the port's
+own later commits merged in (latest: `1a59bdd`, the port's v2.4.9 — 16 audited fixes, VCOM diagnostic
+logging, `ID_MM_DEVICE_IGNORE` in the udev rules). The merge source is the BSL-1.1 Linux port this line
+forks from (`Redminote11tech/kirin-tool-linux`), *not* the relicensed original the
+[FORK-NOTICE](docs/FORK-NOTICE.md) sync-stop is about. Everything below is added or changed on top;
+the exhaustive per-release list is in [docs/refresh-changelog.md](docs/refresh-changelog.md).
 
 | Change | Why it exists |
 | :--- | :--- |
@@ -208,6 +211,8 @@ If USB access is denied, add yourself to the right groups and reconnect:
 ```bash
 # The bundled rule grants GROUP="uucp" on every distro (no adbusers/plugdev split);
 # a local desktop session also gets access via TAG+="uaccess", the group covers ssh/CI.
+# Both of its lines set ENV{ID_MM_DEVICE_IGNORE}="1" so ModemManager stops claiming the
+# Huawei nodes as a modem (it would hold the VCOM tty or the fastboot device open).
 sudo usermod -aG uucp "$USER"
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```

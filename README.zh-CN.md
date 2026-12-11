@@ -53,7 +53,10 @@ GUI、无头 CLI 与 MCP server 共用同一份实现，每一个破坏性操作
 
 ## 这条线相对上游改了什么
 
-基线 = 接手时那个「上游 v2.4.2/v2.4.8 的 Avalonia 移植」。下表是之后新增/修改的内容，
+基线 = 接手时那个「上游 v2.4.2/v2.4.8 的 Avalonia 移植」，**加上**移植线自己后来的提交（最新一次是
+`1a59bdd` 即移植线 v2.4.9：16 项审计修复 + VCOM 诊断日志 + udev 规则里的 `ID_MM_DEVICE_IGNORE`）。
+合并来源是这条线所属的 BSL-1.1 Linux 移植仓（`Redminote11tech/kirin-tool-linux`），**不是**
+[FORK-NOTICE](docs/FORK-NOTICE.md) 里「停止同步」所指的那个重新许可的原始仓。下表是再往上的新增/修改，
 逐版本明细见 [docs/refresh-changelog.md](docs/refresh-changelog.md)。
 
 | 改动 | 为什么存在 |
