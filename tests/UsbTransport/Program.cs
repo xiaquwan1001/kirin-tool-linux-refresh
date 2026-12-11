@@ -21,6 +21,69 @@ using(var f=new Fake()){
  t.Dispose();Check(read.Wait(2000)&&read.Result,"close releases pending read");
 }
 // ---------------------------------------------------------------------------------------------
+// Regression (upstream PR #5 review): real Huawei UPDATE.APP headers carry a per-4 KiB CRC16
+// table and grow with the partition, so the old 4 KiB cap rejected every real package. These are
+// the header sizes a real VOG-L29 10.0.0.190 UPDATE.APP declares: KERNEL 12,386 /
+// ERECOVERY_RAMDISK 16,482 / PREAS 343,244 / SUPER 1,953,612 bytes. Both the tree list and the
+// extracted payload are asserted, so accepting the header but writing the wrong bytes still fails.
+// ---------------------------------------------------------------------------------------------
+string largeRoot = Path.Combine(Path.GetTempPath(), "kirin-large-hdr-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(largeRoot);
+try
+{
+    byte[] largePayload = Encoding.ASCII.GetBytes("realistic-large-header-payload");
+    foreach (int headerLen in new[] { 12386, 16482, 343244, 1953612 })
+    {
+        string app = Path.Combine(largeRoot, "UPDATE-" + headerLen + ".APP");
+        string outDir = Path.Combine(largeRoot, "out-" + headerLen);
+        using (var w = new BinaryWriter(File.Create(app)))
+        {
+            w.Write(new byte[12]);
+            w.Write(new byte[] { 0x55, 0xaa, 0x5a, 0xa5 });
+            w.Write(headerLen); w.Write(0); w.Write(Encoding.ASCII.GetBytes("HWTEST00")); w.Write(0);
+            w.Write((uint)largePayload.Length); w.Write(new byte[32]);
+            var name = new byte[32]; Encoding.ASCII.GetBytes("ERECOVERY_RAMDISK").CopyTo(name, 0); w.Write(name);
+            w.Write(new byte[headerLen - 92]); w.Write(largePayload);
+            while (w.BaseStream.Position % 4 != 0) w.Write((byte)0);
+        }
+        var extracted = new Kirin_Tool.Services.USBUpdate.USBUpdateApp(_ => { }, outDir)
+            .ExtractAllPartitions(app, extractUnlockCode: true);
+        Check(extracted.Contains("ERECOVERY_RAMDISK 1") &&
+            File.ReadAllBytes(Path.Combine(outDir, "ERECOVERY_RAMDISK.img")).SequenceEqual(largePayload),
+            "extractor: a real " + headerLen + "-byte UPDATE.APP header is accepted and the payload extracted intact");
+    }
+
+    // The other side of the same bound: a declared header length that cannot be inside the package
+    // must abort instead of allocating, so the fix is not "no bound at all".
+    foreach ((int declared, string why) in new[]
+    {
+        (1024, "1 KiB declared but only a few bytes remain in the package"),
+        (int.MaxValue, "int.MaxValue bytes"),
+        (32 * 1024 * 1024, "32 MiB, over the 16 MiB absolute ceiling"),
+        (97, "below the 98-byte fixed part"),
+    })
+    {
+        string app = Path.Combine(largeRoot, "BAD-" + declared + ".APP");
+        string outDir = Path.Combine(largeRoot, "bad-" + declared);
+        using (var w = new BinaryWriter(File.Create(app)))
+        {
+            w.Write(new byte[12]);
+            w.Write(new byte[] { 0x55, 0xaa, 0x5a, 0xa5 });
+            w.Write(declared); w.Write(0); w.Write(Encoding.ASCII.GetBytes("HWTEST00")); w.Write(0);
+            w.Write(4u); w.Write(new byte[32]);
+            var name = new byte[32]; Encoding.ASCII.GetBytes("ERECOVERY_RAMDISK").CopyTo(name, 0); w.Write(name);
+            w.Write(new byte[6]); w.Write(new byte[] { 1, 2, 3, 4 });
+        }
+        Throws<InvalidDataException>(() =>
+            new Kirin_Tool.Services.USBUpdate.USBUpdateApp(_ => { }, outDir).ExtractAllPartitions(app),
+            "extractor: a declared header length of " + why + " is refused instead of allocated");
+    }
+}
+finally
+{
+    try { Directory.Delete(largeRoot, true); } catch { }
+}
+// ---------------------------------------------------------------------------------------------
 // S1 (audit 2026-11-15 round3 §1.1): the UPDATE.APP partition name is 32 attacker-controlled
 // bytes that used to be concatenated into an output path with no check at all. The extractor now
 // runs every name through Utils/PartitionNames and re-checks the resolved path, so a package
