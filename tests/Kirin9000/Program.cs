@@ -28,6 +28,18 @@ foreach(var unknown in new[]{"","hisi000","his i990","kirin990","HISI990x"})
 }
 Check(ChipCapabilities.IsKnownChip("HISI990")&&ChipCapabilities.Allows("HISI990","unlock-fastboot"),"known chip matching is case-insensitive");
 Check(ChipCapabilities.NoticeFor("hisi990")==null,"a known chip has no notice");
+// Upstream PR #5 review: the dropdown reports "none" before a CPU is chosen. That is the
+// unselected default, not an unknown chip: flash-xml and reboot never consult the loader table,
+// so they stay available; every other operation (all write paths included) stays denied and no
+// chip notice is shown. Unknown/typo chips keep the D-17 deny-everything behaviour.
+Check(ChipCapabilities.IsUnselected("none")&&ChipCapabilities.IsUnselected(" NONE "),"the unselected default is recognised case-insensitively");
+Check(!ChipCapabilities.IsKnownChip("none"),"the unselected default is not a known chip");
+Check(ChipCapabilities.Allows("none","flash-xml")&&ChipCapabilities.Allows("none","reboot"),"unselected CPU can still flash an XML and reboot (neither consults a loader entry)");
+foreach(var operation in new[]{"read-info","read-sn","read-psid","reboot-usb-update","dump-partitions","full-ota","convert-oem","frp-remove","write-sn","oeminfo","oeminfo-flash","downgrade-enable","enable-downgrade","vcom-unlock","unlock-fastboot","unlock-bootloader","sw-testpoint-enter","sw-testpoint-exit"})
+ Check(!ChipCapabilities.Allows("none",operation),"unselected CPU is still denied "+operation);
+Check(ChipCapabilities.NoticeFor("none")==null,"the unselected default has no chip notice");
+Check(ChipCapabilities.NoticeFor("hisi000")==ChipCapabilities.UnknownChipNotice,"a typo chip still gets the unknown notice");
+Console.WriteLine("PASS PR #5: unselected \"none\" only opens flash-xml/reboot");
 Console.WriteLine("PASS D-17 unknown chipset is denied instead of allowed-everything");
 Check(RescuePartitionPlan.ForChip("hisi9000").Select(x=>x.Image).SequenceEqual(new[]{"ERECOVERY","ERECOVERY_RAMDISK","ERECOVERY_VENDOR"}),"Mate40 firmware image names");
 Check(RescuePartitionPlan.ForChip("hisi9000")[0].Target=="rescue_recovery","explicit experimental destination");
