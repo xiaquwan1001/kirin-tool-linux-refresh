@@ -79,6 +79,9 @@ public static class CommandOutput
         foreach (string line in Lines(stream))
         {
             string upper = line.ToUpperInvariant();
+            // Bundled Huawei fastboot logs "UltraFlash refused (remote: 'Command not allowed'); using standard flashing"
+            // before falling back to standard flashing and succeeding; do not treat that fallback notice as failure.
+            if (upper.Contains("USING STANDARD FLASHING", StringComparison.Ordinal)) continue;
             foreach (string prefix in FailureLinePrefixes)
             {
                 if (upper.StartsWith(prefix, StringComparison.Ordinal)) return true;

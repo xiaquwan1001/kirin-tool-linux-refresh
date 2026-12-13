@@ -120,9 +120,13 @@ public partial class MainWindow
     {
         string chip = GetSelectedCpu();
         if (ChipCapabilities.Allows(chip, operation)) return true;
-        // The notice names the actual reason: an unknown/typo chip gets its own text instead of
-        // the kirin-9000 one, which used to be shown for every denial (upstream review of PR #5).
-        await _dialogService.ShowMessageBox("Notice", ChipCapabilities.NoticeFor(chip) ?? ChipCapabilities.UnsupportedNotice, showHeading: true);
+        // The notice names the actual reason: an unselected dropdown asks for a CPU model, an
+        // unknown/typo chip gets its own text, instead of the kirin-9000 one, which used to be
+        // shown for every denial (upstream review of PR #5).
+        string notice = ChipCapabilities.IsUnselected(chip)
+            ? ChipCapabilities.SelectCpuNotice
+            : ChipCapabilities.NoticeFor(chip) ?? ChipCapabilities.UnsupportedNotice;
+        await _dialogService.ShowMessageBox("Notice", notice, showHeading: true);
         return false;
     }
     private async void ReadPsid_Click(object? sender, Avalonia.Interactivity.RoutedEventArgs e)

@@ -276,6 +276,16 @@ void Check(bool ok, string name) { if (!ok) throw new Exception("FAIL " + name);
         "a loader variable read is not a success on its own");
     Check(v(null, "SUCCESS") == CommandOutputVerdict.Succeeded,
         "SUCCESS token is accepted too");
+    // PR #7 fallout: the bundled Huawei fastboot logs the UltraFlash refusal and its fallback
+    // before succeeding, so that notice line alone must not fail the whole reply.
+    Check(v(null, "UltraFlash refused (remote: 'Command not allowed'); using standard flashing\nWriting 'boot'   OKAY [  0.100s]")
+          == CommandOutputVerdict.Succeeded,
+        "the Huawei UltraFlash fallback notice is not a failure when standard flashing succeeds");
+    Check(v(null, "using standard flashing\nFAILED (remote: 'flash write failure')")
+          == CommandOutputVerdict.Failed,
+        "the fallback notice does not mask a real failure on the same stream");
+    Check(v("using standard flashing", null) == CommandOutputVerdict.Unknown,
+        "the fallback notice alone is neither success nor failure");
 }
 
 Console.WriteLine("PASS " + checks + " checks");

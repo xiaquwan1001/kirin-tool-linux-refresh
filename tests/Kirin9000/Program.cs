@@ -85,6 +85,12 @@ foreach(var command in new[]{"unlock-fastboot","write-sn","frp-remove","enable-d
  Notice(()=>execute.Invoke(owner,[command]),command);
 foreach(var handler in new[]{"DumpPartitions_Click","FlashFromXml_Click","StartFullOtaButton_Click","BtnConvertOem_Click","RebootDevice_Click"})
  Notice(()=>typeof(MainWindow).GetMethod(handler,BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(owner,[new Button(),new RoutedEventArgs(Button.ClickEvent)]),handler);
+// Unselected dropdown: the denial asks for a CPU model instead of naming kirin 9000 (PR #5/#7
+// review), while a known-but-denied chip keeps the kirin-9000 text above.
+combo.SelectedIndex=0;Dispatcher.UIThread.RunJobs();
+execute.Invoke(owner,["write-sn"]);Dispatcher.UIThread.RunJobs();
+{var d=owner.OwnedWindows.Single();Check(d.Title=="Notice"&&d.GetVisualDescendants().OfType<TextBlock>().Any(t=>t.Text==ChipCapabilities.SelectCpuNotice),"an unselected CPU asks for a CPU model, not the kirin-9000 notice");d.Close();Dispatcher.UIThread.RunJobs();}
+combo.SelectedItem=combo.Items.OfType<ComboBoxItem>().Single(x=>x.Content?.ToString()?.Contains("hisi9000")==true);Dispatcher.UIThread.RunJobs();
 // Exercise the real rescue handler with synthetic archives and a local process stub.
 // No physical USB or firmware payload is used.
 string fixtureDir=Path.Combine(Path.GetTempPath(),"kirin9000-rescue-"+Guid.NewGuid().ToString("N"));
