@@ -36,19 +36,29 @@ public static class ChipCapabilities
         string.Equals(chip?.Trim(), Unselected, System.StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
-    /// The only two actions that do not consult a loader entry: flashing a fastboot XML
-    /// (MainWindow.HandleFlashXml) and rebooting both never look at
-    /// <see cref="FirmwareUnlocker.CpuAddresses"/>. They keep working on an unselected CPU;
-    /// every other operation still needs a known chip.
+    /// Operations that do not depend on a loader entry: pure fastboot reads, OEMInfo conversion,
+    /// the XML partition-set flash, the plain reboot and the USB-Update reboot. None of them
+    /// consults <see cref="FirmwareUnlocker.CpuAddresses"/> (the only caller is
+    /// <c>MainWindow.HandleUnlockFastboot</c>), so they stay available with no CPU selected —
+    /// before D-17 an unselected CPU allowed everything, and closing these would break the
+    /// default unselected state instead of only the writes that need a known SoC
+    /// (upstream review of PR #5).
+    /// Everything else (frp-remove, write-sn, enable-downgrade, unlock-fastboot,
+    /// unlock-bootloader, sw-testpoint-*) rewrites loader- or SoC-specific state and stays closed.
+    /// <c>flash-ota</c> / <c>oeminfo-convert</c> are the capability-registry ids of the same two
+    /// actions the GUI gates as <c>full-ota</c> / <c>convert-oem</c>; both spellings must agree or
+    /// the CLI matrix would report a different answer than the GUI.
     /// </summary>
-    private static bool IsUnselectedAllowed(string operation) =>
-        operation is "flash-xml" or "reboot";
+    private static bool IsChipAgnostic(string operation) =>
+        operation is "read-info" or "read-sn" or "read-psid" or "reboot-usb-update"
+            or "full-ota" or "flash-ota" or "convert-oem" or "oeminfo-convert"
+            or "dump-partitions" or "flash-xml" or "reboot";
 
     public static bool Allows(string chip, string operation)
     {
-        // "none" is the unselected default, not a typo: the loader-independent actions keep
+        // "none" is the unselected default, not a typo: the chip-agnostic actions must keep
         // working there (upstream review of PR #5), while every write path stays closed.
-        if (IsUnselected(chip)) return IsUnselectedAllowed(operation);
+        if (IsUnselected(chip)) return IsChipAgnostic(operation);
 
         // Unknown chip: nothing is granted (previously: everything was).
         if (!IsKnownChip(chip)) return false;

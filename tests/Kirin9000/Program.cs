@@ -28,18 +28,25 @@ foreach(var unknown in new[]{"","hisi000","his i990","kirin990","HISI990x"})
 }
 Check(ChipCapabilities.IsKnownChip("HISI990")&&ChipCapabilities.Allows("HISI990","unlock-fastboot"),"known chip matching is case-insensitive");
 Check(ChipCapabilities.NoticeFor("hisi990")==null,"a known chip has no notice");
-// Upstream PR #5 review: the dropdown reports "none" before a CPU is chosen. That is the
-// unselected default, not an unknown chip: flash-xml and reboot never consult the loader table,
-// so they stay available; every other operation (all write paths included) stays denied and no
-// chip notice is shown. Unknown/typo chips keep the D-17 deny-everything behaviour.
+// Upstream PR #5 review (fork decision 2026-12-13: follow upstream): the dropdown reports "none"
+// before a CPU is chosen. That is the unselected default, not an unknown chip: the nine actions
+// that never consult the loader table stay available (read-info/read-sn/read-psid/
+// reboot-usb-update/full-ota/convert-oem/dump-partitions/flash-xml/reboot), while every
+// loader-dependent write (frp-remove, write-sn, oeminfo*, downgrade, vcom-unlock, unlock-*,
+// sw-testpoint-*) stays denied and no chip notice is shown. Unknown/typo chips keep the D-17
+// deny-everything behaviour.
 Check(ChipCapabilities.IsUnselected("none")&&ChipCapabilities.IsUnselected(" NONE "),"the unselected default is recognised case-insensitively");
 Check(!ChipCapabilities.IsKnownChip("none"),"the unselected default is not a known chip");
-Check(ChipCapabilities.Allows("none","flash-xml")&&ChipCapabilities.Allows("none","reboot"),"unselected CPU can still flash an XML and reboot (neither consults a loader entry)");
-foreach(var operation in new[]{"read-info","read-sn","read-psid","reboot-usb-update","dump-partitions","full-ota","convert-oem","frp-remove","write-sn","oeminfo","oeminfo-flash","downgrade-enable","enable-downgrade","vcom-unlock","unlock-fastboot","unlock-bootloader","sw-testpoint-enter","sw-testpoint-exit"})
- Check(!ChipCapabilities.Allows("none",operation),"unselected CPU is still denied "+operation);
+foreach(var operation in new[]{"read-info","read-sn","read-psid","reboot-usb-update","full-ota","convert-oem","dump-partitions","flash-xml","reboot"})
+ Check(ChipCapabilities.Allows("none",operation),"unselected CPU can still do the loader-independent "+operation);
+foreach(var operation in new[]{"frp-remove","write-sn","oeminfo","oeminfo-flash","downgrade-enable","enable-downgrade","vcom-unlock","unlock-fastboot","unlock-bootloader","sw-testpoint-enter","sw-testpoint-exit"})
+ Check(!ChipCapabilities.Allows("none",operation),"unselected CPU is still denied the loader-dependent "+operation);
 Check(ChipCapabilities.NoticeFor("none")==null,"the unselected default has no chip notice");
+Check(ChipCapabilities.Allows("none","flash-ota")==ChipCapabilities.Allows("none","full-ota")
+ &&ChipCapabilities.Allows("none","oeminfo-convert")==ChipCapabilities.Allows("none","convert-oem"),
+ "the capability-registry ids answer like their GUI spelling (otherwise the CLI matrix would disagree with the GUI)");
 Check(ChipCapabilities.NoticeFor("hisi000")==ChipCapabilities.UnknownChipNotice,"a typo chip still gets the unknown notice");
-Console.WriteLine("PASS PR #5: unselected \"none\" only opens flash-xml/reboot");
+Console.WriteLine("PASS PR #5: unselected \"none\" opens the nine loader-independent actions only");
 Console.WriteLine("PASS D-17 unknown chipset is denied instead of allowed-everything");
 Check(RescuePartitionPlan.ForChip("hisi9000").Select(x=>x.Image).SequenceEqual(new[]{"ERECOVERY","ERECOVERY_RAMDISK","ERECOVERY_VENDOR"}),"Mate40 firmware image names");
 Check(RescuePartitionPlan.ForChip("hisi9000")[0].Target=="rescue_recovery","explicit experimental destination");
