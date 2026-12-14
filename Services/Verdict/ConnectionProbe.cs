@@ -65,7 +65,7 @@ public static class ConnectionProbe
     ///
     /// The strictness moves to the serial side, where it must stay: the adb-compatible table carries
     /// the serial before the tab and *replaces it with a prose sentence* when the node exists but is
-    /// not writable ("no permissions (missing udev rules…); see [url]"). A writable-less device is
+    /// not writable ("no permissions (missing udev rules…); see [url]"). A node we cannot write to is
     /// not a device we can drive, so that row must not count: the serial field is required to be a
     /// single bare token (no whitespace), which those sentinels cannot satisfy. A line with no tab at
     /// all is only the space-padded long listing (<c>serial&lt;padding&gt;fastboot usb:1-1</c>); there,
