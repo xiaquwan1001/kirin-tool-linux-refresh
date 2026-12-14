@@ -108,6 +108,33 @@ void Check(bool ok, string name) { if (!ok) throw new Exception("FAIL " + name);
     Check(ConnectionProbe.StatusToken(ReadOutcomeKind.Ok) == "ok", "the Ok token is unchanged");
     Check(ConnectionProbe.ParseDevices("A\tfastboot\nB\tfastboot\n", null), "multi-line tables parse");
     Check(!ConnectionProbe.ParseDevices("A\tfastboot\r\n", "B"), "the pinned check is per column, not substring");
+
+    // The bundled Huawei-parity client prints the USB interface description instead of the word
+    // "fastboot" (usb_linux.cpp: info->interface from sysfs), so the second column is not a literal
+    // to compare. Real capture from the 3.2.0 regression (P40pro, product=kirin990):
+    Check(ConnectionProbe.ParseDevices("MDX5T20730009849\t CDC Abstract Control Model (ACM)\n", null),
+        "the bundled client's interface-description row counts as a device (3.2.0 regression)");
+    Check(ConnectionProbe.Classify(Devices("MDX5T20730009849\t CDC Abstract Control Model (ACM)\n"), null, "MDX5T20730009849").Value,
+        "the bundled client's row also satisfies the pinned-serial rule");
+    Check(ConnectionProbe.ParseDevices("MDX5T20730009849\tfastboot\n", null),
+        "the platform-tools row is still accepted (Google shape)");
+    Check(ConnectionProbe.ParseDevices("MDX5T20730009849\tfastboot\tusb:1-1\n", null),
+        "a tab-separated long listing (devices -l) is accepted");
+    Check(ConnectionProbe.ParseDevices("MDX5T20730009849                 fastboot usb:1-1\n", null),
+        "the space-padded long listing is accepted when its status word is fastboot");
+    Check(!ConnectionProbe.ParseDevices("", null) && !ConnectionProbe.ParseDevices(null, null) &&
+          !ConnectionProbe.ParseDevices("   \n\r\n", null),
+        "no output (or blank output) is still no device");
+    Check(!ConnectionProbe.ParseDevices("MDX5T20730009849\n", null), "a lone serial with no status column is not a device row");
+    Check(!ConnectionProbe.ParseDevices("no permissions (missing udev rules? user is in the plugdev group); see [http://developer.android.com/tools/device.html]\t fastboot\n", null),
+        "a present-but-unwritable node (prose where the serial belongs) is not a usable device");
+    Check(!ConnectionProbe.ParseDevices("no permissions; see [http://developer.android.com/tools/device.html]\t fastboot\n", null),
+        "the same rejection holds for the short permissions text");
+    Check(!ConnectionProbe.ParseDevices("insufficient permissions for device: user in plugdev group; are your udev rules wrong?\n", null),
+        "a permissions error line is not a device row");
+    Check(!ConnectionProbe.ParseDevices("List of devices attached\n\n", null), "a header line is not a device row");
+    Check(!ConnectionProbe.ParseDevices("< waiting for device >\n", null), "the waiting-for-device preamble is not a device row");
+    Check(!ConnectionProbe.ParseDevices("MDX5T20730009849\t\n", null), "a serial with an empty status field is not a complete row");
 }
 
 // ---------------------------------------------------------------- 5. diagnostic log (S23)

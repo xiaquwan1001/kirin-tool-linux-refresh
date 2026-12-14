@@ -51,16 +51,55 @@ public static class ConnectionProbe
     /// <summary>
     /// True when the <c>fastboot devices</c> table lists a device in fastboot mode (optionally only
     /// <paramref name="pinnedSerial"/>). Pure, so the parsing itself is assertable.
+    ///
+    /// The column *after* the serial is not compared to a literal, because the wording there is the
+    /// client's, not the protocol's. Google platform-tools print <c>serial&lt;TAB&gt;fastboot</c>; the
+    /// client this tool ships (AOSP android-tools + the vendor patch, see
+    /// <c>fastboot-modern/build.sh</c>) prints the USB interface description it read from sysfs, e.g.
+    /// <c>serial&lt;TAB&gt; CDC Abstract Control Model (ACM)</c> (<c>usb_linux.cpp</c> fills
+    /// <c>info-&gt;interface</c> from <c>.../&lt;iface&gt;:1.0/interface</c>). Requiring the literal
+    /// "fastboot" made <c>IsDeviceConnected</c> permanently false against the bundled client — the
+    /// 2026-12-12 regression where <c>info</c> said "not-connected" and the GUI said "Device Not
+    /// Found" while <c>fastboot devices</c> listed the phone. Any non-empty status/interface text
+    /// after the serial therefore counts.
+    ///
+    /// The strictness moves to the serial side, where it must stay: the adb-compatible table carries
+    /// the serial before the tab and *replaces it with a prose sentence* when the node exists but is
+    /// not writable ("no permissions (missing udev rules…); see [url]"). A writable-less device is
+    /// not a device we can drive, so that row must not count: the serial field is required to be a
+    /// single bare token (no whitespace), which those sentinels cannot satisfy. A line with no tab at
+    /// all is only the space-padded long listing (<c>serial&lt;padding&gt;fastboot usb:1-1</c>); there,
+    /// an interface description is indistinguishable from a prose sentence, so only the literal
+    /// "fastboot" status is accepted.
     /// </summary>
     public static bool ParseDevices(string? stream, string? pinnedSerial)
     {
         if (string.IsNullOrWhiteSpace(stream)) return false;
         return stream!
             .Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
-            .Select(line => line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
-            .Any(columns => columns.Length >= 2 &&
-                string.Equals(columns[1], "fastboot", StringComparison.OrdinalIgnoreCase) &&
-                (pinnedSerial == null || string.Equals(columns[0], pinnedSerial, StringComparison.OrdinalIgnoreCase)));
+            .Select(line => ListedSerial(line))
+            .Any(serial => serial != null &&
+                (pinnedSerial == null || string.Equals(serial, pinnedSerial, StringComparison.OrdinalIgnoreCase)));
+    }
+
+    /// <summary>The serial of one <c>fastboot devices</c> row, or null when the row is not a device.</summary>
+    private static string? ListedSerial(string line)
+    {
+        int tab = line.IndexOf('\t');
+        if (tab >= 0)
+        {
+            string serial = line.Substring(0, tab).Trim();
+            string status = line.Substring(tab + 1).Trim();
+            if (serial.Length == 0 || status.Length == 0) return null;
+            // The prose replacement for an unwritable node always contains a space; a real serial never does.
+            if (serial.Any(char.IsWhiteSpace)) return null;
+            return serial;
+        }
+
+        string[] columns = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        return columns.Length >= 2 && string.Equals(columns[1], "fastboot", StringComparison.OrdinalIgnoreCase)
+            ? columns[0]
+            : null;
     }
 
     /// <summary>The status token <c>info</c>/<c>doctor</c> print for a non-Ok probe kind.</summary>
