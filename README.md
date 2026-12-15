@@ -197,12 +197,13 @@ no separate .NET runtime is needed. Asset names, deb layout, dependency policy:
 [docs/fork-release.md](docs/fork-release.md).
 
 Both **x86-64** and **aarch64 / ARM64** Linux are built from the same commit; pick the assets whose
-name matches your machine (`uname -m`: `x86_64` or `aarch64`).
+name matches your machine (`uname -m`: `x86_64` or `aarch64`). The arm64 `.deb`, `.tar.gz` and
+single-file CLI are published; the portable AppImage is x86-64 only for now.
 
 | Format | Install |
 | :--- | :--- |
 | **.deb** | `sudo apt install ./kirin-tool-linux_<ver>_amd64.deb` (or `_arm64.deb`) — self-contained; installs `kirin-tool` (GUI) + `kirin-tool-cli` (CLI/MCP) + udev rules |
-| **AppImage** | `chmod +x kirin-tool-linux-<ver>-x86_64.AppImage && ./kirin-tool-linux-<ver>-x86_64.AppImage` (`aarch64` variant for ARM; no FUSE2? add `--appimage-extract-and-run`) |
+| **AppImage** | `chmod +x kirin-tool-linux-<ver>-x86_64.AppImage && ./kirin-tool-linux-<ver>-x86_64.AppImage` (x86-64 only; no FUSE2? add `--appimage-extract-and-run`) |
 | **tar.gz** | `tar xf kirin-tool-linux-<ver>-x86_64.tar.gz -C ~/opt/kirin-tool-linux && ~/opt/kirin-tool-linux/Kirin-Tool` (`-aarch64.tar.gz` on ARM) |
 | **CLI binary** | download `kirin-tool-cli-<ver>-linux-x86_64` (or `-linux-arm64`), `chmod +x`, run — doubles as an MCP stdio server |
 

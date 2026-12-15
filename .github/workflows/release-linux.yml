@@ -1,13 +1,13 @@
 name: release-linux
 
-# Fork release pipeline: builds the three Linux delivery formats from one commit and
-# attaches them to a GitHub release.
-#   * kirin-tool-linux-<ver>-x86_64.AppImage  (portable, glibc 2.31)
-#   * kirin-tool-linux_<ver>_amd64.deb        (GUI + headless CLI, self-contained)
-#   * kirin-tool-linux-<ver>-x86_64.tar.gz    (same tree as the deb, for no-root use)
-#   * kirin-tool-cli-<ver>-linux-x86_64        (single-file headless CLI)
-# Everything is built inside ubuntu:20.04 so the binaries keep glibc 2.31 compatibility;
-# the AppImage script refuses to run on a newer glibc on purpose.
+# Fork release pipeline: builds the Linux delivery formats from one commit and attaches
+# them to a GitHub release.
+#   x86_64:  AppImage (portable, glibc 2.31) + deb + tar.gz + single-file CLI
+#   aarch64: deb + tar.gz + single-file CLI (AppImage is x86_64-only for now)
+# Both architectures are built natively in an ubuntu:20.04 container (x86_64 on
+# ubuntu-24.04, aarch64 on ubuntu-24.04-arm) so the binaries keep glibc 2.31
+# compatibility; the AppImage script refuses to run on a newer glibc on purpose.
+# Asset/package names come from packaging/arch.sh (the host architecture).
 #
 # Upstream build.yml is dispatch-only in this fork (see the comment there) so a tag push
 # produces exactly one set of artifacts.
@@ -31,11 +31,21 @@ defaults:
 
 jobs:
   build:
-    name: build binaries + deb + AppImage (glibc 2.31)
-    runs-on: ubuntu-24.04
+    name: build binaries + deb + CLI (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     container:
       image: ubuntu:20.04
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            appimage: true
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            appimage: false
     env:
       DOTNET_NOLOGO: 'true'
       DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
@@ -62,12 +72,24 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Resolve version
+      - name: Resolve version and architecture
         run: |
           V="$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' Kirin-Tool.csproj | head -n1)"
           test -n "$V"
-          echo "VERSION=$V" >> "$GITHUB_ENV"
-          echo "Building $V for ${GITHUB_REF_NAME:-dispatch}"
+          . ./packaging/arch.sh
+          test "$KIRIN_ARCH" = "${{ matrix.arch }}"
+          case "$KIRIN_ARCH" in
+            x86_64) CLI_ASSET=linux-x86_64 ;;
+            aarch64) CLI_ASSET=linux-arm64 ;;
+          esac
+          {
+            echo "VERSION=$V"
+            echo "KIRIN_ARCH=$KIRIN_ARCH"
+            echo "KIRIN_RID=$KIRIN_RID"
+            echo "KIRIN_DEB_ARCH=$KIRIN_DEB_ARCH"
+            echo "CLI_ASSET=$CLI_ASSET"
+          } >> "$GITHUB_ENV"
+          echo "Building $V for ${KIRIN_ARCH} (${KIRIN_RID}, deb ${KIRIN_DEB_ARCH}) on ${GITHUB_REF_NAME:-dispatch}"
 
       # ---- GUI app tree (self-contained + bundled Huawei-parity fastboot + loaders) ----
       - name: Publish app tree (deb payload)
@@ -78,7 +100,7 @@ jobs:
       # ---- headless CLI: one self-contained file, compressed bundle ----
       - name: Publish CLI (single file, self-contained)
         run: |
-          dotnet publish KirinTool.Cli/KirinTool.Cli.csproj -c Release -r linux-x64 \
+          dotnet publish KirinTool.Cli/KirinTool.Cli.csproj -c Release -r "$KIRIN_RID" \
             --self-contained true \
             -p:PublishSingleFile=true \
             -p:EnableCompressionInSingleFile=true \
@@ -102,11 +124,16 @@ jobs:
           test -f publish-deb/loaders/hisi990/fastboot.ktl
           test -f publish-deb/libkirin_usb_update.so
 
+      # ---- one-architecture + baseline ISA + glibc floor gate on the publish tree ----
+      - name: Verify publish tree architecture and portability
+        run: python3 ./packaging/check-portable-elf.py publish-deb --arch "$KIRIN_ARCH"
+
       # ---- packaging ----
       - name: Build deb
         run: ./packaging/build-deb.sh publish-deb "$VERSION" "" dist
 
       - name: Build AppImage
+        if: matrix.appimage
         env:
           KIRIN_BUILD_COMMIT: ${{ github.sha }}
           KIRIN_CLI_BINARY: cli-out/KirinTool.Cli
@@ -116,11 +143,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          mv kirin-tool-linux-"$VERSION"-x86_64.AppImage dist/
-          tar czf "dist/kirin-tool-linux-${VERSION}-x86_64.tar.gz" -C publish-deb .
-          install -m755 cli-out/KirinTool.Cli "dist/kirin-tool-cli-${VERSION}-linux-x86_64"
-          ( cd dist && sha256sum -- * > "SHA256SUMS-${VERSION}.txt" && cat "SHA256SUMS-${VERSION}.txt" )
-          dpkg-deb -I "dist/kirin-tool-linux_${VERSION}_amd64.deb" | sed -n '1,14p'
+          if [ "${{ matrix.appimage }}" = "true" ]; then
+            mv "kirin-tool-linux-${VERSION}-x86_64.AppImage" dist/
+          fi
+          tar czf "dist/kirin-tool-linux-${VERSION}-${KIRIN_ARCH}.tar.gz" -C publish-deb .
+          install -m755 cli-out/KirinTool.Cli "dist/kirin-tool-cli-${VERSION}-${CLI_ASSET}"
+          ( cd dist && sha256sum -- * > "SHA256SUMS-${VERSION}-${KIRIN_ARCH}.txt" && cat "SHA256SUMS-${VERSION}-${KIRIN_ARCH}.txt" )
+          dpkg-deb -I "dist/kirin-tool-linux_${VERSION}_${KIRIN_DEB_ARCH}.deb" | sed -n '1,14p'
           ls -lh dist
 
       # ---- verification: the packages must actually install and run ----
@@ -135,6 +164,7 @@ jobs:
           dpkg -s kirin-tool-linux | sed -n '1,10p'
 
       - name: Verify AppImage unpacks and bundled binaries run
+        if: matrix.appimage
         run: |
           set -euo pipefail
           APPIMAGE="$(ls dist/*.AppImage)"
@@ -156,7 +186,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: kirin-tool-linux-release-${{ github.sha }}
+          name: kirin-tool-linux-release-${{ matrix.arch }}-${{ github.sha }}
           path: dist/
           if-no-files-found: error
           retention-days: 30
@@ -170,8 +200,18 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: kirin-tool-linux-release-${{ github.sha }}
+          pattern: kirin-tool-linux-release-*-${{ github.sha }}
+          merge-multiple: true
           path: dist
+
+      - name: Write combined checksums
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          cd dist
+          rm -f SHA256SUMS-*.txt
+          sha256sum -- * > "SHA256SUMS-${VERSION}.txt"
+          cat "SHA256SUMS-${VERSION}.txt"
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
@@ -183,25 +223,31 @@ jobs:
             dist/*.AppImage
             dist/*.deb
             dist/*.tar.gz
-            dist/kirin-tool-cli-*-linux-x86_64
+            dist/kirin-tool-cli-*-linux-*
             dist/SHA256SUMS-*.txt
           body: |
             Fork build of Kirin Tool for Linux (downstream of Redminote11tech/kirin-tool-linux).
 
             Formats
-            - `kirin-tool-linux-*-x86_64.AppImage` — portable GUI, no install, glibc >= 2.31
-            - `kirin-tool-linux_*_amd64.deb` — GUI + headless CLI, self-contained (no .NET needed)
-            - `kirin-tool-linux-*-x86_64.tar.gz` — same app tree for `~/opt` style installs
-            - `kirin-tool-cli-*-linux-x86_64` — single-file headless CLI / MCP stdio server
+            - `kirin-tool-linux-*-x86_64.AppImage` — portable GUI, no install, glibc >= 2.31 (x86-64)
+            - `kirin-tool-linux_*_amd64.deb` / `kirin-tool-linux_*_arm64.deb` — GUI + headless CLI,
+              self-contained (no .NET needed), x86-64 and ARM64
+            - `kirin-tool-linux-*-x86_64.tar.gz` / `*-aarch64.tar.gz` — same app tree for `~/opt`
+              style installs
+            - `kirin-tool-cli-*-linux-x86_64` / `kirin-tool-cli-*-linux-arm64` — single-file headless
+              CLI / MCP stdio server
+
+            The ARM64 native helpers (fastboot, libusb bridge) are built at the ARMv8-A baseline
+            (no SVE/SVE2), so the arm64 deb runs from Cortex-A53 to Oryon.
 
             What this fork adds on top of upstream 2.4.8: GUI scroll/focus fixes, a headless CLI +
             MCP entry point, and a real Full-OTA write path (`flash-ota`) that was verified on a
             Huawei P40 Pro (ELS-AN00): 46/46 partitions written through a temporary loader, device
             booted 22 s after reboot.
 
-            Install (deb): `sudo apt install ./kirin-tool-linux_*_amd64.deb`, then run `kirin-tool`
-            (GUI) or `kirin-tool-cli --help`. A udev rule granting access to 12d1 USB devices is
-            included; it grants GROUP="uucp" on every distro (a local desktop session also gets
-            TAG+="uaccess"), so add yourself to `uucp` for ssh/container sessions.
+            Install (deb): `sudo apt install ./kirin-tool-linux_*_amd64.deb` (or `_arm64.deb`), then
+            run `kirin-tool` (GUI) or `kirin-tool-cli --help`. A udev rule granting access to 12d1
+            USB devices is included; it grants GROUP="uucp" on every distro (a local desktop session
+            also gets TAG+="uaccess"), so add yourself to `uucp` for ssh/container sessions.
 
             Licenses: BSL-1.1 for the app, plus the notices under /usr/share/licenses/kirin-tool-linux.

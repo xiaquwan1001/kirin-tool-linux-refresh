@@ -1,20 +1,22 @@
 # Fork release pipeline (deb · AppImage · binaries)
 
 This fork ships its own builds instead of waiting for upstream releases. Everything is produced from
-the fork's `main` by `.github/workflows/release-linux.yml` in an `ubuntu:20.04` container, so the
-binaries stay compatible with **glibc 2.31** (the AppImage script refuses to build on newer glibc).
+the fork's `main` by `.github/workflows/release-linux.yml`: x86_64 on `ubuntu-24.04`, aarch64 on
+`ubuntu-24.04-arm`, both inside an `ubuntu:20.04` container, so the binaries stay compatible with
+**glibc 2.31** (the AppImage script refuses to build on newer glibc).
 
 ## What a release contains
 
 | Asset | What it is | Notes |
 |---|---|---|
-| `kirin-tool-linux-<ver>-x86_64.AppImage` | portable GUI | no install; bundled runtime, fastboot and loaders |
+| `kirin-tool-linux-<ver>-x86_64.AppImage` | portable GUI | no install; bundled runtime, fastboot and loaders; x86-64 only |
 | `kirin-tool-linux_<ver>_amd64.deb` | GUI + headless CLI | self-contained; installs to `/usr/lib/kirin-tool-linux` |
-| `kirin-tool-linux-<ver>-x86_64.tar.gz` | same tree as the deb | for `~/opt` style installs, no root |
-| `kirin-tool-cli-<ver>-linux-x86_64` | single-file CLI | ~50 MiB compressed bundle (v2.4.12: 52.3 MB); also an MCP stdio server |
+| `kirin-tool-linux_<ver>_arm64.deb` | GUI + headless CLI (ARM64) | same layout/Depends, built natively on arm64 |
+| `kirin-tool-linux-<ver>-x86_64.tar.gz` / `-aarch64.tar.gz` | same tree as the deb | for `~/opt` style installs, no root |
+| `kirin-tool-cli-<ver>-linux-x86_64` / `-linux-arm64` | single-file CLI | ~50 MiB compressed bundle; also an MCP stdio server |
 | `SHA256SUMS-<ver>.txt` | checksums | verify before flashing anything |
 
-All four come from the same commit and are smoke-tested in CI before upload:
+All assets come from the same commit and are smoke-tested in CI before upload:
 `KirinTool.Cli --help | grep flash-ota`, `KirinTool.Cli version`, `fastboot --version` (must report the
 Huawei-parity build), and presence of `loaders/hisi990/fastboot.ktl` and `libkirin_usb_update.so`.
 
@@ -81,7 +83,10 @@ gh run watch                  # optional
 ```
 
 A `workflow_dispatch` run builds the same artifacts **without** publishing a release, which is how the
-pipeline is validated before tagging.
+pipeline is validated before tagging. Both architectures build in parallel; the release job merges the
+two artifact sets and writes one combined `SHA256SUMS-<ver>.txt`.
+
+ARM64 details (baseline ISA, build prerequisites, what was verified): [docs/arm64-linux.md](arm64-linux.md).
 
 ## Building the same artifacts locally
 

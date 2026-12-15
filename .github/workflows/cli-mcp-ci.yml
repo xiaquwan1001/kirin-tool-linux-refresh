@@ -183,17 +183,22 @@ jobs:
   # archive. Pinned, not ubuntu-latest: latest silently migrates (Oct 2026 → 26.04),
   # which would change what this gate proves without any commit saying so.
   packaging-smoke:
-    name: deb packaging smoke (synthetic publish tree, ${{ matrix.os }})
+    name: deb packaging smoke (synthetic publish tree, ${{ matrix.os }} / ${{ matrix.deb_arch }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        os:
+        include:
           # libicu74 era. Keep this as the upgrade floor.
-          - ubuntu-24.04
+          - os: ubuntu-24.04
+            deb_arch: amd64
           # GA since 2026-09: the release the user's host runs. libicu78 lives here.
-          - ubuntu-26.04
+          - os: ubuntu-26.04
+            deb_arch: amd64
+          # arm64 writer + apt simulation on a native arm64 runner (same script, host arch).
+          - os: ubuntu-24.04-arm
+            deb_arch: arm64
     steps:
       - uses: actions/checkout@v7
 
@@ -223,7 +228,7 @@ jobs:
           echo "built: $DEB"
           dpkg-deb -I "$DEB" | tee /tmp/control.txt
           grep -q 'Package: kirin-tool-linux' /tmp/control.txt
-          grep -q 'Architecture: amd64' /tmp/control.txt
+          grep -q 'Architecture: ${{ matrix.deb_arch }}' /tmp/control.txt
           dpkg-deb -c "$DEB" > /tmp/contents.txt
           for f in usr/lib/kirin-tool-linux/Kirin-Tool usr/bin/kirin-tool usr/bin/kirin-tool-cli \
                    usr/lib/udev/rules.d/51-kirin-tool-fastboot.rules usr/share/applications/kirin-tool.desktop; do

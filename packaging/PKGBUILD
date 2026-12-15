@@ -1,6 +1,6 @@
 # Maintainer: Redminote11tech
 pkgname=kirin-tool-linux
-pkgver=3.0.0
+pkgver=3.2.1
 pkgrel=1
 pkgdesc='Kirin Tool for Linux - experimental Kirin 9000 and native HiSilicon tools'
 # Both are first-class: publish.sh picks the RID from packaging/arch.sh (host arch).

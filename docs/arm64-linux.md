@@ -1,10 +1,13 @@
 # ARM64 / aarch64 Linux
 
-Status: **built and smoke-tested on this tree; no Huawei device has been flashed from an
-aarch64 host yet.** Everything below describes what the code does, not what has been
-proven against hardware. Device-side behaviour (VCOM handshake, loader upload, fastboot
-writes) is architecture-independent by construction — it is the same USB protocol driven
-by the same bundled loader blobs — but "same protocol" is an argument, not a measurement.
+Status: **the arm64 deb / tar.gz / single-file CLI are built natively in CI (GitHub
+`ubuntu-24.04-arm` + `ubuntu:20.04`) and installed/smoke-tested on the arm64 runner; no
+Huawei device has been flashed from an aarch64 host yet.** Everything below describes
+what the code does, not what has been proven against hardware. Device-side behaviour
+(VCOM handshake, loader upload, fastboot writes) is architecture-independent by
+construction — it is the same USB protocol driven by the same bundled loader blobs —
+but "same protocol" is an argument, not a measurement. The portable AppImage is still
+x86-64 only.
 
 ## What used to be x86-64 only
 
@@ -30,9 +33,15 @@ cannot rot in one script while working in another.
 # host architecture (the normal case: build on the machine you will run on)
 ./packaging/publish.sh publish-out
 
-# cross build: needs a matching toolchain (aarch64-linux-gnu-gcc) and native libraries
-KIRIN_ARCH=aarch64 ./packaging/publish.sh publish-out-arm64
+# CI builds each architecture natively on a matching runner
+# (x86_64 on ubuntu-24.04, aarch64 on ubuntu-24.04-arm, both inside ubuntu:20.04).
 ```
+
+`KIRIN_ARCH=x86_64|aarch64` can select a target, but a real cross build still needs a
+matching C/C++ toolchain, an arm64 pkg-config/sysroot for libusb and protobuf, and a
+matching `.NET` runtime pack; the release pipeline therefore builds on a native runner of
+each architecture instead of pretending the host compiler can cross-compile the native
+helpers.
 
 ## Baseline ISA
 
@@ -81,14 +90,17 @@ offline feed replaces nuget.org rather than adding to it. A self-contained publi
 
 ## What the aarch64 build produces
 
-Same four assets as x86-64, with `aarch64` / `arm64` in the names:
+Three assets are published for arm64, with `aarch64` / `arm64` in the names:
 
 | Asset | Notes |
 | :--- | :--- |
-| `kirin-tool-linux-<ver>-aarch64.AppImage` | portable GUI; needs an `aarch64` AppImage runtime |
 | `kirin-tool-linux_<ver>_arm64.deb` | `Architecture: arm64`, same layout and Depends lists |
 | `kirin-tool-linux-<ver>-aarch64.tar.gz` | the deb tree for `~/opt` installs |
 | `kirin-tool-cli-<ver>-linux-arm64` | single-file headless CLI / MCP stdio server |
+
+The portable AppImage stays x86-64 only: a portable aarch64 image has not been built or
+smoke-tested in CI yet. `packaging/build-appimage.sh` understands aarch64, but treat an
+`aarch64.AppImage` built with `KIRIN_PORTABLE=0` as host-native only (not shippable).
 
 `packaging/build-deb.sh` refuses to package a publish tree whose `BUILD-ARCH` (written by
 `publish.sh`) or whose `libkirin_usb_update.so` ELF machine does not match the target: a
@@ -103,15 +115,19 @@ requires an old-glibc arm64 rootfs; on a current distro use `KIRIN_PORTABLE=0`, 
 the floor check (and the `gcc-10` pin) for a host-native image, e.g. a local smoke test.
 Such an image runs only on hosts at least as new as the build host — do not ship it.
 
-## Verification performed on this tree
+## Verification performed
 
-- `packaging/publish.sh` runs to completion on aarch64 (Debian sid, .NET 10.0.405, GCC 14),
-  producing the app tree, the bundled fastboot engine and both USB probes.
-- `publish-out/fastboot/fastboot --version` reports the Huawei-parity build.
-- `publish-out/KirinTool.Cli --help`, `version` and an `mcp` stdio `tools/list` round-trip.
-- `packaging/build-deb.sh` produces `kirin-tool-linux_3.0.0_arm64.deb` and its own
-  `depends`/layout self-checks pass.
-- `packaging/check-portable-elf.py --arch aarch64` passes over the whole tree.
+- On a native aarch64 host (Debian sid, .NET 10.0.405, GCC 14): `packaging/publish.sh`
+  runs to completion, `fastboot --version` reports the Huawei-parity build, the CLI
+  `--help` / `version` / MCP `tools/list` round-trip, `build-deb.sh` produces
+  `kirin-tool-linux_<ver>_arm64.deb` with its layout/depends self-checks, and
+  `check-portable-elf.py --arch aarch64` passes over the whole tree.
+- In the release workflow (aarch64 runner + ubuntu:20.04 container): the deb is installed
+  with `apt-get install`, `kirin-tool-cli --help | grep flash-ota` and `version` run, the
+  tarball is extracted and its CLI runs, and `check-portable-elf.py publish-deb --arch
+  aarch64` verifies the single-architecture tree / ARMv8-A baseline / glibc 2.31 floor.
+- `cli-mcp-ci.yml` `packaging-smoke` also builds and apt-simulates the arm64 deb writer on
+  an `ubuntu-24.04-arm` runner.
 
 Not verified: any flashing, unlock or VCOM step from an aarch64 host, and the arm64
-AppImage (built only as a host-native image, see above).
+AppImage (not shipped, see above).

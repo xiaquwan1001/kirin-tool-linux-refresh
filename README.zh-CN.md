@@ -184,13 +184,15 @@ agent 的请求会以审批弹窗的形式出现在 GUI 里，弹窗写明发起
 
 预编译产物在[发布页](https://github.com/xiaquwan1001/kirin-tool-linux-refresh/releases/latest)，不需要
 另装 .NET 运行时。资产名、deb 布局与依赖策略见 [docs/fork-release.md](docs/fork-release.md)。
+**x86-64 与 aarch64 / ARM64** 都从同一提交构建（`uname -m` 选对应资产）；arm64 目前发布
+`.deb`、`.tar.gz` 与单文件 CLI，便携 AppImage 仅 x86-64。
 
 | 格式 | 安装 |
 | :--- | :--- |
-| **.deb** | `sudo apt install ./kirin-tool-linux_<ver>_amd64.deb` —— 自包含，装 `kirin-tool`（GUI）+ `kirin-tool-cli`（CLI/MCP）+ udev 规则 |
+| **.deb** | `sudo apt install ./kirin-tool-linux_<ver>_amd64.deb`（ARM64 用 `_arm64.deb`）—— 自包含，装 `kirin-tool`（GUI）+ `kirin-tool-cli`（CLI/MCP）+ udev 规则 |
 | **AppImage** | `chmod +x kirin-tool-linux-<ver>-x86_64.AppImage && ./kirin-tool-linux-<ver>-x86_64.AppImage`（没有 FUSE2 就加 `--appimage-extract-and-run`） |
-| **tar.gz** | `tar xf kirin-tool-linux-<ver>-x86_64.tar.gz -C ~/opt/kirin-tool-linux && ~/opt/kirin-tool-linux/Kirin-Tool` |
-| **CLI 单文件** | 下载 `kirin-tool-cli-<ver>-linux-x86_64`，`chmod +x` 后直接跑——同时就是 MCP stdio server |
+| **tar.gz** | `tar xf kirin-tool-linux-<ver>-x86_64.tar.gz -C ~/opt/kirin-tool-linux && ~/opt/kirin-tool-linux/Kirin-Tool`（ARM64 用 `-aarch64.tar.gz`） |
+| **CLI 单文件** | 下载 `kirin-tool-cli-<ver>-linux-x86_64`（ARM64 用 `-linux-arm64`），`chmod +x` 后直接跑——同时就是 MCP stdio server |
 
 资产与包名刻意保留历史字符串 `kirin-tool-linux`：改仓库名不应顺手改 deb 包名（那会破坏升级路径）。
 
