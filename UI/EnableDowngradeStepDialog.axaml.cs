@@ -13,6 +13,7 @@ namespace Kirin_Tool.UI
         public EnableDowngradeStepDialog()
         {
             InitializeComponent();
+            WindowFit.Attach(this);
         }
 
         public void UpdateStepStatus(int stepNumber, bool success)

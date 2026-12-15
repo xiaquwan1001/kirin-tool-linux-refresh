@@ -24,8 +24,10 @@
                   Title="Flashing UPDATE.APP Partitions"
                   Width="900"
                   Height="550"
+                  MinWidth="560"
+                  MinHeight="360"
                   WindowStartupLocation="CenterOwner"
-                  CanResize="False" SystemDecorations="BorderOnly"
+                  CanResize="True" SystemDecorations="BorderOnly"
                   Background="{DynamicResource AppCardBrush}">
 
     <Border Background="{DynamicResource AppCardBrush}" 

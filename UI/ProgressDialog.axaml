@@ -8,11 +8,15 @@
         x:Class="Kirin_Tool.UI.ProgressDialog"
         Title="Unlock in Progress"
         Width="700"
+        MinWidth="420"
+        MinHeight="220"
         WindowStartupLocation="CenterOwner"
-        CanResize="False" SystemDecorations="BorderOnly">
+        CanResize="True" SystemDecorations="BorderOnly">
 
   <Border Background="{DynamicResource AppCardBrush}" CornerRadius="8" BorderBrush="{DynamicResource AppBorderBrush}" BorderThickness="1">
-    <StackPanel Margin="32,24,32,24">
+    <Grid Margin="32,24,32,24" RowDefinitions="*,Auto">
+    <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <StackPanel>
       <ItemsControl ItemsSource="{Binding ProgressItems}">
         <ItemsControl.ItemTemplate>
           <DataTemplate>
@@ -44,7 +48,27 @@
         </ItemsControl.ItemTemplate>
       </ItemsControl>
 
-      <Grid Margin="0,32,0,0">
+      <!-- Session audit log path: stays on screen after the run so it can be cat-ed later. -->
+      <SelectableTextBlock Name="LogPathTextBlock"
+                           Margin="0,12,0,0"
+                           Foreground="DimGray"
+                           TextWrapping="Wrap"
+                           FontSize="12"
+                           IsVisible="False"
+                           Text=""/>
+
+      <!-- Operation session directory (v2.4.15 log merge): session.jsonl + transcript + summary. -->
+      <SelectableTextBlock Name="SessionPathTextBlock"
+                           Margin="0,4,0,0"
+                           Foreground="DimGray"
+                           TextWrapping="Wrap"
+                           FontSize="12"
+                           IsVisible="False"
+                           Text=""/>
+    </StackPanel>
+    </ScrollViewer>
+
+      <Grid Grid.Row="1" Margin="0,16,0,0">
         <Grid.ColumnDefinitions>
           <ColumnDefinition Width="*"/>
           <ColumnDefinition Width="Auto"/>
@@ -67,24 +91,6 @@
                 IsVisible="False"
                 Click="CloseButton_Click"/>
       </Grid>
-
-      <!-- Session audit log path: stays on screen after the run so it can be cat-ed later. -->
-      <SelectableTextBlock Name="LogPathTextBlock"
-                           Margin="0,12,0,0"
-                           Foreground="DimGray"
-                           TextWrapping="Wrap"
-                           FontSize="12"
-                           IsVisible="False"
-                           Text=""/>
-
-      <!-- Operation session directory (v2.4.15 log merge): session.jsonl + transcript + summary. -->
-      <SelectableTextBlock Name="SessionPathTextBlock"
-                           Margin="0,4,0,0"
-                           Foreground="DimGray"
-                           TextWrapping="Wrap"
-                           FontSize="12"
-                           IsVisible="False"
-                           Text=""/>
-    </StackPanel>
+    </Grid>
   </Border>
 </Window>

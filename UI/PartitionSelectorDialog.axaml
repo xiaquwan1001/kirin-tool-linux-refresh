@@ -24,23 +24,26 @@
                   Title="Select Partitions to Flash"
                   Width="800"
                   Height="750"
+                  MinWidth="520"
+                  MinHeight="380"
                   WindowStartupLocation="CenterOwner"
-                  CanResize="False" SystemDecorations="BorderOnly">
+                  CanResize="True" SystemDecorations="BorderOnly">
 
     <Border Background="{DynamicResource AppCardBrush}" CornerRadius="8" BorderBrush="{DynamicResource AppBorderBrush}" BorderThickness="1">
         <Grid Margin="32,24,32,24">
             <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="*"/>
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
 
-            <Grid Grid.Row="0" Margin="0,0,0,20">
+            <Grid Grid.Row="0" Margin="0,0,0,12">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="60"/>
-                    <ColumnDefinition Width="300"/>
                     <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
 
                 <CheckBox Grid.Column="0" 
@@ -65,10 +68,28 @@
                           Margin="20,0,0,0"/>
             </Grid>
 
-            <ScrollViewer Grid.Row="1" 
-                         VerticalScrollBarVisibility="Auto"
-                         HorizontalScrollBarVisibility="Disabled"
-                         MaxHeight="500">
+            <!-- Search + one-click redline exclusion: the list can carry 50+ entries, so the
+                 entries the operator must untick (modemnvm_update / modemnvm_cust, …) are both
+                 tagged and reachable without scrolling pixel by pixel. -->
+            <Grid Grid.Row="1" Margin="0,0,0,12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBox Grid.Column="0"
+                         x:Name="SearchBox"
+                         Watermark="Search partition name…"
+                         Margin="0,0,12,0"
+                         TextChanged="SearchBox_TextChanged"/>
+                <Button Grid.Column="1"
+                        x:Name="DeselectRedlineButton"
+                        Content="Deselect redline partitions"
+                        Click="DeselectRedlineButton_Click"/>
+            </Grid>
+
+            <ScrollViewer Grid.Row="2" 
+                         VerticalScrollBarVisibility="Visible"
+                         HorizontalScrollBarVisibility="Disabled">
                 <ItemsControl ItemsSource="{Binding Partitions}">
                     <ItemsControl.ItemTemplate>
                         <DataTemplate>
@@ -80,8 +101,9 @@
                                 <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="60"/>
-                                        <ColumnDefinition Width="300"/>
                                         <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="120"/>
                                     </Grid.ColumnDefinitions>
 
                                     <CheckBox Grid.Column="0" 
@@ -94,12 +116,22 @@
                                               FontFamily="Consolas"
                                               FontSize="13"/>
 
-                                    <TextBlock Grid.Column="2" 
+                                    <TextBlock Grid.Column="2"
+                                              Text="REDLINE"
+                                              IsVisible="{Binding IsRedline}"
+                                              VerticalAlignment="Center"
+                                              Foreground="{DynamicResource AppCautionBrush}"
+                                              FontSize="11"
+                                              FontWeight="SemiBold"
+                                              Margin="8,0,8,0"/>
+
+                                    <TextBlock Grid.Column="3" 
                                               Text="{Binding FormattedSize}"
                                               VerticalAlignment="Center"
                                               Foreground="{DynamicResource AppMutedTextBrush}"
                                               FontSize="12"
-                                              Margin="20,0,0,0"/>
+                                              HorizontalAlignment="Right"
+                                              Margin="12,0,0,0"/>
                                 </Grid>
                             </Border>
                         </DataTemplate>
@@ -107,17 +139,19 @@
                 </ItemsControl>
             </ScrollViewer>
 
-            <TextBlock Grid.Row="2"
+            <TextBlock Grid.Row="3"
                       Text="{Binding StatusText}"
-                      Margin="0,20,0,0"
+                      Margin="0,12,0,0"
                       Foreground="DimGray"
                       FontSize="14"
+                      TextWrapping="Wrap"
                       HorizontalAlignment="Center"/>
 
-            <StackPanel Grid.Row="3" 
+            <!-- Pinned below the scrollable list: the exit row stays on screen on a small display. -->
+            <StackPanel Grid.Row="4" 
                        Orientation="Horizontal" 
                        HorizontalAlignment="Right" 
-                       Margin="0,20,0,0">
+                       Margin="0,12,0,0">
                 <Button x:Name="CancelButton"
                           Content="Cancel"
                           Margin="0,0,10,0"

@@ -8,13 +8,15 @@
         Title="FRP Lock removal in Progress"
         Width="450"
         Height="300"
+        MinWidth="360"
+        MinHeight="220"
         WindowStartupLocation="CenterOwner"
-        CanResize="False" SystemDecorations="BorderOnly">
+        CanResize="True" SystemDecorations="BorderOnly">
 
-  <!-- Content can exceed the fixed window height (wrapped step text); let it scroll instead of clipping. -->
-  <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
   <Border Background="{DynamicResource AppCardBrush}" CornerRadius="8" BorderBrush="{DynamicResource AppBorderBrush}" BorderThickness="1">
-    <StackPanel Margin="32,24,32,24">
+    <Grid Margin="32,24,32,24" RowDefinitions="*,Auto">
+    <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <StackPanel>
       <Grid Margin="0,12">
         <Grid.ColumnDefinitions>
           <ColumnDefinition Width="80"/>
@@ -78,9 +80,11 @@
                     HorizontalAlignment="Center"/>
       </Grid>
 
-      <Grid Margin="0,32,0,0">
+      </StackPanel>
+    </ScrollViewer>
+      <Grid Grid.Row="1" Margin="0,16,0,0">
         <Grid.ColumnDefinitions>
-          <ColumnDefinition Width="250"/>
+          <ColumnDefinition Width="*"/>
           <ColumnDefinition Width="100"/>
         </Grid.ColumnDefinitions>
 
@@ -101,7 +105,6 @@
                 IsVisible="False"
                 Click="CloseButton_Click"/>
       </Grid>
-    </StackPanel>
+    </Grid>
   </Border>
-  </ScrollViewer>
 </Window>

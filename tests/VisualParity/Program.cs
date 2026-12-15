@@ -29,7 +29,7 @@ Check(window.WindowState==WindowState.Maximized,"caption maximizes");
 captionButtons[1].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));Pump();
 Check(window.WindowState==WindowState.Normal,"caption restores");
 var appVersion = typeof(Kirin_Tool.MainWindow).Assembly.GetName().Version?.ToString(3);
-Check(!string.IsNullOrEmpty(appVersion) && window.Title.Contains("v" + appVersion) && window.Title.Contains("Linux port by Redminote11tech"),"version and Linux-port attribution appear in the window title (v" + appVersion + ")");
+Check(!string.IsNullOrEmpty(appVersion) && window.Title?.Contains("v" + appVersion) == true && window.Title.Contains("Linux port by Redminote11tech"),"version and Linux-port attribution appear in the window title (v" + appVersion + ")");
 Check(caption.GetVisualDescendants().OfType<TextBlock>().Any(t=>t.Text==window.Title),"caption and desktop title agree");
 Capture("welcome",window);
 var nav=window.FindControl<ListBox>("NavigationListBox")!;

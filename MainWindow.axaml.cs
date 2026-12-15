@@ -147,6 +147,7 @@ namespace Kirin_Tool
         public MainWindow()
         {
             InitializeComponent();
+            UI.WindowFit.Attach(this);
 
             _dialogService = new Services.DialogService(this);
 

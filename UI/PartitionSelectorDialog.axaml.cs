@@ -18,8 +18,10 @@
  * Contact Information: https://kirintool.cfd
  */
 
+using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Kirin_Tool.Models;
+using Kirin_Tool.Utils;
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
@@ -30,11 +32,14 @@ namespace Kirin_Tool.UI
 {
     public partial class PartitionSelectorDialog : Window, INotifyPropertyChanged
     {
+        private readonly List<PartitionInfo> _allPartitions = new();
         private ObservableCollection<PartitionInfo> _partitions = new();
         private string _statusText = string.Empty;
+        private string _searchText = string.Empty;
         private bool _updatingSelectAll = false;
         private bool? _selectAllState = false;
 
+        /// <summary>The rows currently visible (all entries, or those matching the search box).</summary>
         public ObservableCollection<PartitionInfo> Partitions
         {
             get => _partitions;
@@ -55,7 +60,7 @@ namespace Kirin_Tool.UI
             }
         }
 
-        public bool HasSelectedPartitions => Partitions?.Any(p => p.IsSelected) == true;
+        public bool HasSelectedPartitions => _allPartitions.Any(p => p.IsSelected);
 
         public bool? SelectAllState
         {
@@ -82,19 +87,38 @@ namespace Kirin_Tool.UI
         public PartitionSelectorDialog(List<PartitionInfo> partitions)
         {
             InitializeComponent();
+            WindowFit.Attach(this);
 
-            Partitions = new ObservableCollection<PartitionInfo>(partitions ?? new List<PartitionInfo>());
+            _allPartitions = partitions ?? new List<PartitionInfo>();
 
-            foreach (var partition in Partitions)
+            foreach (var partition in _allPartitions)
             {
                 partition.PropertyChanged += OnPartitionPropertyChanged;
             }
 
             DataContext = this;
+            ApplyFilter();
             UpdateStatusText();
             UpdateSelectAllState();
 
             this.Closed += OnDialogClosed;
+        }
+
+        private void SearchBox_TextChanged(object? sender, TextChangedEventArgs e)
+        {
+            _searchText = SearchBox?.Text ?? string.Empty;
+            ApplyFilter();
+            UpdateStatusText();
+            UpdateSelectAllState();
+        }
+
+        private void ApplyFilter()
+        {
+            string needle = _searchText.Trim();
+            IEnumerable<PartitionInfo> visible = string.IsNullOrEmpty(needle)
+                ? _allPartitions
+                : _allPartitions.Where(p => p.Name.Contains(needle, StringComparison.OrdinalIgnoreCase));
+            Partitions = new ObservableCollection<PartitionInfo>(visible);
         }
 
         private void OnPartitionPropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -148,26 +172,50 @@ namespace Kirin_Tool.UI
             UpdateStatusText();
         }
 
+        private void DeselectRedlineButton_Click(object? sender, RoutedEventArgs e)
+        {
+            _updatingSelectAll = true;
+            try
+            {
+                foreach (var partition in _allPartitions)
+                {
+                    if (partition.IsRedline) partition.IsSelected = false;
+                }
+            }
+            finally
+            {
+                _updatingSelectAll = false;
+            }
+
+            OnPropertyChanged(nameof(HasSelectedPartitions));
+            UpdateSelectAllState();
+            UpdateStatusText();
+        }
+
         private void UpdateStatusText()
         {
-            if (Partitions == null)
+            if (_allPartitions.Count == 0)
             {
                 StatusText = "No partitions available";
                 return;
             }
 
-            var selectedCount = Partitions.Count(p => p.IsSelected);
-            var totalCount = Partitions.Count;
+            var selected = _allPartitions.Where(p => p.IsSelected).ToList();
+            var totalSize = selected.Sum(p => (long)p.Size);
+            var redlineSelected = selected.Count(p => p.IsRedline);
+            string text = selected.Count == 0
+                ? $"{_allPartitions.Count} partitions available"
+                : $"{selected.Count} of {_allPartitions.Count} partitions selected ({FormatBytes(totalSize)})";
 
-            if (selectedCount == 0)
-            {
-                StatusText = $"{totalCount} partitions available";
-            }
-            else
-            {
-                var totalSize = Partitions.Where(p => p.IsSelected).Sum(p => (long)p.Size);
-                StatusText = $"{selectedCount} of {totalCount} partitions selected ({FormatBytes(totalSize)})";
-            }
+            if (selected.Count > 0)
+                text += redlineSelected > 0
+                    ? $" · {redlineSelected} redline selected"
+                    : " · no redline selected";
+
+            if (!string.IsNullOrEmpty(_searchText.Trim()))
+                text += $" · showing {Partitions.Count} match(es)";
+
+            StatusText = text;
         }
 
         private string FormatBytes(long bytes)
@@ -202,17 +250,15 @@ namespace Kirin_Tool.UI
 
         public void SetSelectedPartitions()
         {
-            SelectedPartitions = Partitions?.Where(p => p.IsSelected).ToList() ?? new List<PartitionInfo>();
+            // Filtering must never drop the selection: return every ticked row, visible or not.
+            SelectedPartitions = _allPartitions.Where(p => p.IsSelected).ToList();
         }
 
         private void OnDialogClosed(object? sender, EventArgs args)
         {
-            if (Partitions != null)
+            foreach (var partition in _allPartitions)
             {
-                foreach (var partition in Partitions)
-                {
-                    partition.PropertyChanged -= OnPartitionPropertyChanged;
-                }
+                partition.PropertyChanged -= OnPartitionPropertyChanged;
             }
 
             this.Closed -= OnDialogClosed;

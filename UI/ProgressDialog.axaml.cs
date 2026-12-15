@@ -20,11 +20,13 @@ namespace Kirin_Tool.UI
         public ProgressDialog()
         {
             InitializeComponent();
+            WindowFit.Attach(this);
         }
 
         public ProgressDialog(ObservableCollection<ProgressItemViewModel> items)
         {
             InitializeComponent();
+            WindowFit.Attach(this);
             ProgressItems = items;
             DataContext = this;
         }

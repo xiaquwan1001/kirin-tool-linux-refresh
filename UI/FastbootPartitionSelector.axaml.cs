@@ -99,6 +99,7 @@ namespace Kirin_Tool.UI
         public FastbootPartitionSelector(List<FastbootPartition> partitions)
         {
             InitializeComponent();
+            WindowFit.Attach(this);
 
             Partitions = new ObservableCollection<FastbootPartition>(partitions ?? new List<FastbootPartition>());
 

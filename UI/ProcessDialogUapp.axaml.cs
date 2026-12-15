@@ -98,6 +98,7 @@ namespace Kirin_Tool.UI
         public ProcessDialogUapp(List<PartitionInfo> selectedPartitions, CancellationTokenSource cancellationTokenSource)
         {
             InitializeComponent();
+            WindowFit.Attach(this);
 
             _cancellationTokenSource = cancellationTokenSource;
 
@@ -116,6 +117,7 @@ namespace Kirin_Tool.UI
         public ProcessDialogUapp(List<(PartitionInfo Partition, string? Source)> partitionsWithSources, CancellationTokenSource cancellationTokenSource)
         {
             InitializeComponent();
+            WindowFit.Attach(this);
 
             _cancellationTokenSource = cancellationTokenSource;
 

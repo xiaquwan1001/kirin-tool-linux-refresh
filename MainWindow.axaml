@@ -24,7 +24,7 @@
                  xmlns:ui="clr-namespace:Kirin_Tool.UI"
                  Title="{x:Static ui:WindowCaption.ApplicationTitle}" Height="700" Width="1000"
                  WindowStartupLocation="CenterScreen" Background="{DynamicResource AppWindowBackgroundBrush}"
-                 SystemDecorations="BorderOnly" MinWidth="1000" MinHeight="700">
+                 SystemDecorations="BorderOnly" MinWidth="720" MinHeight="520">
 
     <Grid x:Name="RootGrid">
         <Grid.RowDefinitions>

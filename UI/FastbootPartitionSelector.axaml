@@ -27,8 +27,10 @@
         Title="Select Partitions"
         Width="600"
         Height="500"
+        MinWidth="460"
+        MinHeight="340"
         WindowStartupLocation="CenterOwner"
-        CanResize="False" SystemDecorations="BorderOnly"
+        CanResize="True" SystemDecorations="BorderOnly"
         Background="{DynamicResource AppCardBrush}">
 
     <Border Background="{DynamicResource AppCardBrush}" 
@@ -80,7 +82,6 @@
                          BorderBrush="{DynamicResource AppBorderBrush}"
                          BorderThickness="1"
                          Padding="12"
-                         MaxHeight="300"
                          Margin="0,0,0,12">
 
                 <ItemsControl ItemsSource="{Binding Partitions}">

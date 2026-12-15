@@ -188,6 +188,45 @@ try
     Check(cancelDialog.PartitionItems[0].StatusColor.Color == Colors.Red && cancelDialog.PartitionItems[0].StatusText == "Cancelled" &&
         cancelDialog.PartitionItems[1].StatusText == "Not extracted", "cancelled unfinished image is red and remaining rows stay neutral");
     cancelDialog.Close();
+    // OTA Edit dialog: all UPDATE.APP entries (incl. modemnvm_update / modemnvm_cust) are listed,
+    // search filters the visible rows without losing hidden selections, and "Deselect redline"
+    // ticks the redline set off in one click; the Cancel/Flash row stays on screen.
+    string editApp = Path.Combine(root, "edit.app");
+    Fixture(editApp, ("MODEMNVM_UPDATE", cust), ("MODEMNVM_CUST", cust), ("BOOT", cust), ("CRC", cust));
+    var editPartitions = new Kirin_Tool.Utils.UpdateApp(editApp, isUsbMode: false).Partitions;
+    var selector = new PartitionSelectorDialog(editPartitions);
+    selector.Show(window); Dispatcher.UIThread.RunJobs();
+    Check(selector.Partitions.Count == 4 &&
+        selector.Partitions.Any(p => p.Name == "modemnvm_update") &&
+        selector.Partitions.Any(p => p.Name == "modemnvm_cust"),
+        "OTA Edit dialog lists every entry including modemnvm_update/modemnvm_cust");
+    Check(selector.Partitions.Single(p => p.Name == "modemnvm_update").IsRedline &&
+        !selector.Partitions.Single(p => p.Name == "boot").IsRedline,
+        "OTA Edit dialog marks the redline entries");
+    var cancelRow = selector.FindControl<Button>("CancelButton")!;
+    var flashRow = selector.FindControl<Button>("FlashButton")!;
+    Check(cancelRow.IsVisible && flashRow.IsVisible && cancelRow.Bounds.Height > 0 && selector.ClientSize.Height > 0 &&
+        cancelRow.Bounds.Bottom <= selector.ClientSize.Height,
+        "OTA Edit dialog exit row stays inside the window");
+    selector.Partitions.Single(p => p.Name == "modemnvm_update").IsSelected = false;
+    selector.FindControl<TextBox>("SearchBox")!.Text = "BOOT";
+    Dispatcher.UIThread.RunJobs();
+    Check(selector.Partitions.Count == 1 && selector.Partitions[0].Name == "boot",
+        "search filters the visible rows");
+    selector.SetSelectedPartitions();
+    var picked = selector.SelectedPartitions!;
+    Check(picked.Any(p => p.Name == "modemnvm_cust") &&
+        !picked.Any(p => p.Name == "modemnvm_update") &&
+        picked.Any(p => p.Name == "boot"),
+        "filtering does not drop hidden selections");
+    selector.FindControl<TextBox>("SearchBox")!.Text = "";
+    foreach (var p in selector.Partitions) p.IsSelected = true;
+    selector.FindControl<Button>("DeselectRedlineButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+    Dispatcher.UIThread.RunJobs();
+    Check(selector.Partitions.Where(p => p.IsRedline).All(p => !p.IsSelected) &&
+        selector.Partitions.Single(p => p.Name == "boot").IsSelected,
+        "Deselect redline clears modemnvm* in one click");
+    selector.Close(); Dispatcher.UIThread.RunJobs();
     window.Close();
     Console.WriteLine($"{checks} extractor checks passed.");
 }

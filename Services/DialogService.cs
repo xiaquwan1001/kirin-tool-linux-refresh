@@ -86,6 +86,34 @@ public class DialogService
     /// </summary>
     public async Task ShowMessageBox(string title, string message, bool showHeading = true)
     {
+        var body = new StackPanel { Margin = new(24), Spacing = 16 };
+        if (showHeading)
+            body.Children.Add(new TextBlock { Text = title, FontSize = 18, FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap });
+        body.Children.Add(new TextBlock
+        {
+            Text = message,
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 14
+        });
+
+        var ok = new Button
+        {
+            Content = "OK",
+            HorizontalAlignment = HorizontalAlignment.Right,
+            MinWidth = 100,
+            Height = 32
+        };
+        var layout = new Grid { RowDefinitions = new RowDefinitions("*,Auto") };
+        layout.Children.Add(new ScrollViewer
+        {
+            VerticalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
+            Content = body
+        });
+        var footer = new Border { Padding = new Thickness(24, 0, 24, 24), Child = ok };
+        Grid.SetRow(footer, 1);
+        layout.Children.Add(footer);
+
         var dialog = new Window
         {
             Title = title,
@@ -96,33 +124,11 @@ public class DialogService
             MinWidth = 300,
             MaxWidth = 500,
             CanResize = false,
-            Content = new StackPanel
-            {
-                Margin = new(24),
-                Spacing = 16,
-                Children =
-                {
-                    new TextBlock
-                    {
-                        Text = message,
-                        TextWrapping = TextWrapping.Wrap,
-                        FontSize = 14
-                    },
-                    new Button
-                    {
-                        Content = "OK",
-                        HorizontalAlignment = HorizontalAlignment.Right,
-                        MinWidth = 100,
-                        Height = 32
-                    }
-                }
-            }
+            Content = layout
         };
 
-        // Wire the OK button
-        var stack = (StackPanel)dialog.Content;
-        ((Button)stack.Children[1]).Click += (_, _) => dialog.Close();
-        if (showHeading) stack.Children.Insert(0, new TextBlock { Text = title, FontSize = 18, FontWeight = FontWeight.SemiBold });
+        ok.Click += (_, _) => dialog.Close();
+        Kirin_Tool.UI.WindowFit.Attach(dialog);
 
         await dialog.ShowDialog<bool?>(_owner);
     }
@@ -134,6 +140,41 @@ public class DialogService
     public async Task<bool> ShowConfirmDialog(string title, string message, string primaryText = "Continue", string closeText = "Cancel")
     {
         var result = false;
+        var close = new Button { Content = closeText, MinWidth = 100, Height = 32 };
+        var primary = new Button { Content = primaryText, MinWidth = 100, Height = 32 };
+        var buttons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Spacing = 8,
+            Children = { close, primary }
+        };
+        var body = new StackPanel
+        {
+            Margin = new(24),
+            Spacing = 16,
+            Children =
+            {
+                new TextBlock { Text = title, FontSize = 18, FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap },
+                new TextBlock
+                {
+                    Text = message,
+                    TextWrapping = TextWrapping.Wrap,
+                    FontSize = 14
+                }
+            }
+        };
+        var layout = new Grid { RowDefinitions = new RowDefinitions("*,Auto") };
+        layout.Children.Add(new ScrollViewer
+        {
+            VerticalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
+            Content = body
+        });
+        var footer = new Border { Padding = new Thickness(24, 0, 24, 24), Child = buttons };
+        Grid.SetRow(footer, 1);
+        layout.Children.Add(footer);
+
         var dialog = new Window
         {
             Title = title,
@@ -144,49 +185,13 @@ public class DialogService
             MinWidth = 350,
             MaxWidth = 500,
             CanResize = false,
-            Content = new StackPanel
-            {
-                Margin = new(24),
-                Spacing = 16,
-                Children =
-                {
-                    new TextBlock
-                    {
-                        Text = message,
-                        TextWrapping = TextWrapping.Wrap,
-                        FontSize = 14
-                    },
-                    new StackPanel
-                    {
-                        Orientation = Orientation.Horizontal,
-                        HorizontalAlignment = HorizontalAlignment.Right,
-                        Spacing = 8,
-                        Children =
-                        {
-                            new Button
-                            {
-                                Content = closeText,
-                                MinWidth = 100,
-                                Height = 32
-                            },
-                            new Button
-                            {
-                                Content = primaryText,
-                                MinWidth = 100,
-                                Height = 32
-                            }
-                        }
-                    }
-                }
-            }
+            Content = layout
         };
 
-        var outerStack = (StackPanel)dialog.Content;
-        var buttonRow = (StackPanel)outerStack.Children[1];
-        ((Button)buttonRow.Children[0]).Click += (_, _) => { result = false; dialog.Close(); };
-        ((Button)buttonRow.Children[1]).Click += (_, _) => { result = true; dialog.Close(); };
+        close.Click += (_, _) => { result = false; dialog.Close(); };
+        primary.Click += (_, _) => { result = true; dialog.Close(); };
+        Kirin_Tool.UI.WindowFit.Attach(dialog);
 
-        outerStack.Children.Insert(0, new TextBlock { Text = title, FontSize = 18, FontWeight = FontWeight.SemiBold });
         await dialog.ShowDialog<bool?>(_owner);
         return result;
     }

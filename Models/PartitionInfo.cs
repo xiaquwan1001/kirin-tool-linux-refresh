@@ -36,6 +36,10 @@ namespace Kirin_Tool.Models
         public long DataOffset { get; set; }
         public long EntryOffset { get; set; }
 
+        // True for device-keyed (redline) partitions, so the OTA Edit dialog can mark them and
+        // offer "Deselect redline" instead of making the user recognise the names.
+        public bool IsRedline => Utils.FlashPolicy.IsRedline(Name);
+
         public bool IsSelected
         {
             get => _isSelected;

@@ -138,7 +138,6 @@ public sealed class AvaloniaApprovalPrompt : IApprovalPrompt
         buttons.Children.Add(deny);
         buttons.Children.Add(approveSession);
         buttons.Children.Add(approveOnce);
-        body.Children.Add(buttons);
 
         bool TypedOk() => confirmBox == null ||
             string.Equals((confirmBox.Text ?? string.Empty).Trim(), model.ConfirmPhrase, StringComparison.Ordinal);
@@ -155,6 +154,23 @@ public sealed class AvaloniaApprovalPrompt : IApprovalPrompt
             };
         }
 
+        // The body can be long (argv, targets, warnings). Keep the Deny/Approve row pinned below
+        // a scrollable body so the prompt is always answerable (and closable) on a small screen.
+        var layout = new Grid { RowDefinitions = new RowDefinitions("*,Auto") };
+        layout.Children.Add(new ScrollViewer
+        {
+            VerticalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
+            Content = new Border { Padding = new Thickness(20), Child = body },
+        });
+        var footer = new Border
+        {
+            Padding = new Thickness(20, 0, 20, 20),
+            Child = buttons,
+        };
+        Grid.SetRow(footer, 1);
+        layout.Children.Add(footer);
+
         var dialog = new Window
         {
             Title = "Approve write: " + request.CapabilityId,
@@ -164,8 +180,9 @@ public sealed class AvaloniaApprovalPrompt : IApprovalPrompt
             MinWidth = 420,
             MaxWidth = 620,
             CanResize = false,
-            Content = new Border { Padding = new Thickness(20), Child = body },
+            Content = layout,
         };
+        Kirin_Tool.UI.WindowFit.Attach(dialog);
 
         deny.Click += (_, _) => { outcome = ApprovalPromptOutcome.Denied; dialog.Close(); };
         approveOnce.Click += (_, _) => { if (TypedOk()) { outcome = ApprovalPromptOutcome.Approved; dialog.Close(); } };
