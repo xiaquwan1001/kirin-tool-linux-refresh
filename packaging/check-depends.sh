@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Answer "will this .deb install on THIS host?" without touching the system.
 #
-# Usage: packaging/check-depends.sh PATH/TO/kirin-tool-linux_<ver>_amd64.deb
+# Usage: packaging/check-depends.sh PATH/TO/kirin-tool-linux_<ver>_<amd64|arm64>.deb
 #
 # Why: the deb's Depends names are distribution-specific (libicu<soname> goes
 # 66 -> 70 -> 74 -> 78 across Ubuntu releases, libssl3 became libssl3t64 in

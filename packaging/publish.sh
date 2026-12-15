@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # One fresh app/native publish path for Arch and AppImage. No USB operations.
+# Architecture comes from packaging/arch.sh (host by default, KIRIN_ARCH to override).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=packaging/arch.sh
+. "$ROOT/packaging/arch.sh"
 OUT="$(realpath -m "${1:-$ROOT/publish-out}")"
 if [[ -e "$OUT" ]]; then echo "Publish destination must be new: $OUT" >&2; exit 1; fi
 cd "$ROOT"
@@ -10,14 +13,23 @@ if [[ -z "$COMMIT" && -f BUILD-COMMIT ]]; then COMMIT="$(cat BUILD-COMMIT)"; fi
 if [[ -z "$COMMIT" ]]; then COMMIT="$(git rev-parse HEAD)"; fi
 export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
 # Avoid makepkg host-specific CPU flags; both formats use the same native inputs.
-export CFLAGS="${KIRIN_NATIVE_CFLAGS:--O2 -Wall -march=x86-64 -mtune=generic}" LDFLAGS="${KIRIN_NATIVE_LDFLAGS:-}"
-dotnet publish Kirin-Tool.csproj -c Release -r linux-x64 --self-contained true \
+# KIRIN_NATIVE_CFLAGS is the portable-AppImage override; the default keeps the
+# baseline ISA of $KIRIN_ARCH and nothing more.
+export CFLAGS="${KIRIN_NATIVE_CFLAGS:--O2 -Wall $KIRIN_NATIVE_MARCH}" LDFLAGS="${KIRIN_NATIVE_LDFLAGS:-}"
+# Offline / mirror builds: KIRIN_NUGET_SOURCE replaces the default nuget.org source
+# (a local folder feed of .nupkg files, or a comma-separated source list). Needed
+# where api.nuget.org is unreachable; CI keeps the default.
+RESTORE_ARGS=()
+if [[ -n "${KIRIN_NUGET_SOURCE:-}" ]]; then RESTORE_ARGS=(-p:RestoreSources="$KIRIN_NUGET_SOURCE"); fi
+dotnet publish Kirin-Tool.csproj -c Release -r "$KIRIN_RID" --self-contained true \
+  "${RESTORE_ARGS[@]}" \
   -p:PublishTrimmed=false -p:DebugType=none -p:DebugSymbols=false -p:NuGetAudit=false \
   -p:SourceRevisionId="$COMMIT" -o "$OUT"
 "$ROOT/fastboot-modern/build.sh" "$OUT"
 for probe in UsbUpdateProbe VcomOpenProbe; do
   TEMP="$(mktemp -d)"
-  dotnet publish "tests/$probe/$probe.csproj" -c Release -r linux-x64 --self-contained false \
+  dotnet publish "tests/$probe/$probe.csproj" -c Release -r "$KIRIN_RID" --self-contained false \
+    "${RESTORE_ARGS[@]}" \
     -p:NuGetAudit=false -p:SourceRevisionId="$COMMIT" -o "$TEMP"
   for suffix in '' .dll .deps.json .runtimeconfig.json; do cp "$TEMP/$probe$suffix" "$OUT/"; done
   rm -rf "$TEMP"
@@ -37,3 +49,4 @@ cp docs/{stable-release,testing-checklist,usb-update-userspace,partition-extract
 cp docs/usb-transfer-diagnostics.md "$OUT/docs/"
 cp packaging/51-kirin-tool-fastboot.rules "$OUT/docs/"
 printf '%s\n' "$COMMIT" > "$OUT/BUILD-COMMIT"
+printf '%s (%s)\n' "$KIRIN_ARCH" "$KIRIN_RID" > "$OUT/BUILD-ARCH"

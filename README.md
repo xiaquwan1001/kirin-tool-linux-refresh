@@ -196,12 +196,19 @@ Prebuilt files are on the [releases page](https://github.com/xiaquwan1001/kirin-
 no separate .NET runtime is needed. Asset names, deb layout, dependency policy:
 [docs/fork-release.md](docs/fork-release.md).
 
+Both **x86-64** and **aarch64 / ARM64** Linux are built from the same commit; pick the assets whose
+name matches your machine (`uname -m`: `x86_64` or `aarch64`).
+
 | Format | Install |
 | :--- | :--- |
-| **.deb** | `sudo apt install ./kirin-tool-linux_<ver>_amd64.deb` — self-contained; installs `kirin-tool` (GUI) + `kirin-tool-cli` (CLI/MCP) + udev rules |
-| **AppImage** | `chmod +x kirin-tool-linux-<ver>-x86_64.AppImage && ./kirin-tool-linux-<ver>-x86_64.AppImage` (no FUSE2? add `--appimage-extract-and-run`) |
-| **tar.gz** | `tar xf kirin-tool-linux-<ver>-x86_64.tar.gz -C ~/opt/kirin-tool-linux && ~/opt/kirin-tool-linux/Kirin-Tool` |
-| **CLI binary** | download `kirin-tool-cli-<ver>-linux-x86_64`, `chmod +x`, run — doubles as an MCP stdio server |
+| **.deb** | `sudo apt install ./kirin-tool-linux_<ver>_amd64.deb` (or `_arm64.deb`) — self-contained; installs `kirin-tool` (GUI) + `kirin-tool-cli` (CLI/MCP) + udev rules |
+| **AppImage** | `chmod +x kirin-tool-linux-<ver>-x86_64.AppImage && ./kirin-tool-linux-<ver>-x86_64.AppImage` (`aarch64` variant for ARM; no FUSE2? add `--appimage-extract-and-run`) |
+| **tar.gz** | `tar xf kirin-tool-linux-<ver>-x86_64.tar.gz -C ~/opt/kirin-tool-linux && ~/opt/kirin-tool-linux/Kirin-Tool` (`-aarch64.tar.gz` on ARM) |
+| **CLI binary** | download `kirin-tool-cli-<ver>-linux-x86_64` (or `-linux-arm64`), `chmod +x`, run — doubles as an MCP stdio server |
+
+ARM64 notes: the shipped `fastboot`/`mke2fs.android`/`make_f2fs` and the libusb bridge are native
+aarch64 binaries built at the ARMv8-A baseline (Cortex-A53 through Oryon), not emulated x86. See
+[docs/arm64-linux.md](docs/arm64-linux.md).
 
 Asset and package names intentionally keep the historical `kirin-tool-linux` string: renaming the
 repository must not silently change the deb package name (that would break upgrades).
@@ -317,6 +324,10 @@ cd kirin-tool-linux-refresh
 ./packaging/publish.sh publish-out
 ./publish-out/Kirin-Tool
 ```
+
+The publish scripts take the target architecture from the host (`packaging/arch.sh`) and accept
+`KIRIN_ARCH=x86_64|aarch64` for a cross build; `KIRIN_NUGET_SOURCE=/path/to/feed` replaces nuget.org
+for offline/mirror builds. Details: [docs/arm64-linux.md](docs/arm64-linux.md).
 
 ### Issues
 

@@ -4,16 +4,26 @@
 # See docs/portable-appimage.md. Never copy optimized host libraries into the image.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=packaging/arch.sh
+. "$ROOT/packaging/arch.sh"
 VERSION="${2:-$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' "$ROOT/Kirin-Tool.csproj" | head -n1)}"
 PUBLISH_DIR="$(realpath -m "${1:-$ROOT/publish-out}")"
 HOST_GLIBC="$(getconf GNU_LIBC_VERSION | awk '{print $2}')"
-if [[ "$(printf '%s\n' "$HOST_GLIBC" 2.31 | sort -V | tail -n1)" != 2.31 ]]; then
-    echo "Portable AppImage must be built with glibc <= 2.31; host is $HOST_GLIBC. See docs/portable-appimage.md." >&2
+# Opt-out for host-native images that are not meant to be portable (e.g. a quick
+# local arm64 smoke build): KIRIN_PORTABLE=0. Releases keep the default.
+PORTABLE="${KIRIN_PORTABLE:-1}"
+if [ "$PORTABLE" != 0 ] && [[ "$(printf '%s\n' "$HOST_GLIBC" "$KIRIN_PORTABLE_GLIBC" | sort -V | tail -n1)" != "$KIRIN_PORTABLE_GLIBC" ]]; then
+    echo "Portable AppImage must be built with glibc <= $KIRIN_PORTABLE_GLIBC; host is $HOST_GLIBC. See docs/portable-appimage.md (KIRIN_PORTABLE=0 for a host-native image)." >&2
     exit 1
 fi
-export KIRIN_NATIVE_CFLAGS='-O2 -Wall -march=x86-64 -mtune=generic'
+export KIRIN_NATIVE_CFLAGS="-O2 -Wall $KIRIN_NATIVE_MARCH"
 export KIRIN_NATIVE_LDFLAGS=''
 export CC="${CC:-gcc-10}" CXX="${CXX:-g++-10}"
+# gcc-10/g++-10 only exist on the Ubuntu 20.04 build images; a host-native arm64
+# build (KIRIN_PORTABLE=0) uses the distro compiler instead of failing on CC.
+if ! command -v "$CC" >/dev/null 2>&1 && [ "$PORTABLE" = 0 ]; then
+    export CC=gcc CXX=g++
+fi
 make -C "$ROOT/native/usb-update" clean
 "$ROOT/packaging/publish.sh" "$PUBLISH_DIR"
 # Optional: carry the headless CLI (single self-contained file) inside the AppImage.
@@ -34,25 +44,25 @@ tar --no-same-owner -xf "$LIBUSB_SOURCE" -C "$STAGE"
 (cd "$STAGE/libusb-1.0.30" && CFLAGS="$KIRIN_NATIVE_CFLAGS" LDFLAGS='' ./configure --disable-static --disable-udev && make -j2)
 cp -L "$STAGE/libusb-1.0.30/libusb/.libs/libusb-1.0.so.0" "$PUBLISH_DIR/libusb-1.0.so.0"
 cp "$ROOT/native/usb-update/LICENSE.libusb" "$PUBLISH_DIR/licenses/LICENSE.libusb"
-printf 'libusb 1.0.30; baseline x86-64; netlink backend; corresponding source: https://github.com/libusb/libusb/releases/tag/v1.0.30\n' > "$PUBLISH_DIR/licenses/libusb-source.txt"
+printf 'libusb 1.0.30; %s; netlink backend; corresponding source: https://github.com/libusb/libusb/releases/tag/v1.0.30\n' "$KIRIN_CPU_BASELINE" > "$PUBLISH_DIR/licenses/libusb-source.txt"
 cp "$ROOT/docs/portable-appimage.md" "$PUBLISH_DIR/docs/"
-python3 "$ROOT/packaging/check-portable-elf.py" "$PUBLISH_DIR"
-printf 'Build glibc: %s\nCPU: baseline x86-64\nlibusb: 1.0.30, netlink, no libudev dependency\nSDK: %s\nCompiler: %s\n' \
- "$HOST_GLIBC" "$(dotnet --version)" "$(gcc -dumpfullversion)" > "$PUBLISH_DIR/PORTABLE-BUILD"
+python3 "$ROOT/packaging/check-portable-elf.py" "$PUBLISH_DIR" --arch "$KIRIN_ARCH"
+printf 'Build glibc: %s\nCPU: %s\nlibusb: 1.0.30, netlink, no libudev dependency\nSDK: %s\nCompiler: %s\n' \
+ "$HOST_GLIBC" "$KIRIN_CPU_BASELINE" "$(dotnet --version)" "$($CC -dumpfullversion)" > "$PUBLISH_DIR/PORTABLE-BUILD"
 APPDIR="$STAGE/AppDir"
 mkdir -p "$APPDIR/usr/bin"
 cp -a "$PUBLISH_DIR/." "$APPDIR/usr/bin/"
 install -m755 "$ROOT/packaging/AppRun" "$APPDIR/AppRun"
 install -m644 "$ROOT/packaging/kirin-tool-appimage.desktop" "$APPDIR/kirin-tool.desktop"
 install -m644 "$ROOT/packaging/kirin-tool.png" "$APPDIR/kirin-tool.png"
-TOOL="$(realpath -m "${APPIMAGETOOL:-$ROOT/appimagetool-x86_64.AppImage}")"
+TOOL="$(realpath -m "${APPIMAGETOOL:-$ROOT/$KIRIN_APPIMAGETOOL}")"
 if [[ ! -f "$TOOL" ]]; then
-    curl -fsSLo "$TOOL" https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+    curl -fsSLo "$TOOL" "https://github.com/AppImage/appimagetool/releases/download/continuous/$KIRIN_APPIMAGETOOL"
 fi
 if [[ ! -x "$TOOL" ]]; then chmod +x "$TOOL"; fi
-OUT="${KIRIN_APPIMAGE_OUT:-$ROOT/kirin-tool-linux-$VERSION-x86_64.AppImage}"
+OUT="${KIRIN_APPIMAGE_OUT:-$ROOT/kirin-tool-linux-$VERSION-$KIRIN_ARCH.AppImage}"
 RUNTIME_ARGS=()
 if [[ -n "${APPIMAGE_RUNTIME:-}" ]]; then RUNTIME_ARGS=(--runtime-file "$APPIMAGE_RUNTIME"); fi
-ARCH=x86_64 "$TOOL" --appimage-extract-and-run "${RUNTIME_ARGS[@]}" "$APPDIR" "$OUT"
+ARCH="$KIRIN_APPIMAGE_ARCH" "$TOOL" --appimage-extract-and-run "${RUNTIME_ARGS[@]}" "$APPDIR" "$OUT"
 chmod +x "$OUT"
 echo "AppImage: $OUT"

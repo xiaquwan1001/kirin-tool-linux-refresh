@@ -18,9 +18,13 @@ VERSION="${2:?usage: build-deb.sh PUBLISH_DIR VERSION [CLI_BINARY] [OUT_DIR]}"
 CLI_BINARY="${3:-}"
 OUT_DIR="${4:-$ROOT}"
 
+# shellcheck source=packaging/arch.sh
+. "$ROOT/packaging/arch.sh"
+
 PKG=kirin-tool-linux
 APP=/usr/lib/$PKG
-ARCH=amd64
+# amd64 or arm64, from the publish tree's own architecture (see packaging/arch.sh).
+ARCH="$KIRIN_DEB_ARCH"
 
 # ---- runtime dependencies ----
 # dpkg alternatives ("a | b") accept only exact package names: there is no
@@ -53,6 +57,26 @@ if ! "$ROOT/packaging/check-loaders.sh" "$PUBLISH"; then
     echo "  Only the packaging smoke may set this; a real package would ship a broken VCOM unlock." >&2
   else
     exit 1
+  fi
+fi
+# A mixed-architecture tree (x86-64 .so in an arm64 deb, or the reverse) installs
+# fine and then fails to start, so refuse it here instead. BUILD-ARCH is written by
+# packaging/publish.sh; older publish trees without it only get the ELF check.
+if [ -f "$PUBLISH/BUILD-ARCH" ]; then
+  BUILT_ARCH="$(cut -d' ' -f1 "$PUBLISH/BUILD-ARCH")"
+  [ "$BUILT_ARCH" = "$KIRIN_ARCH" ] || {
+    echo "✗ publish tree is $BUILT_ARCH but this deb would be $KIRIN_ARCH (override with KIRIN_ARCH=)" >&2; exit 1; }
+fi
+if command -v readelf >/dev/null 2>&1 && [ -f "$PUBLISH/libkirin_usb_update.so" ]; then
+  if [ "$(head -c 4 "$PUBLISH/libkirin_usb_update.so" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]; then
+    # LC_ALL=C: a translated locale prints the Machine field under another name.
+    MACHINE="$(LC_ALL=C readelf -h "$PUBLISH/libkirin_usb_update.so" 2>/dev/null | sed -n 's/^ *Machine: *//p' | head -n1)"
+    case "$KIRIN_ARCH:$MACHINE" in
+      x86_64:*X86-64*|aarch64:*AArch64*) ;;
+      *) echo "✗ libkirin_usb_update.so is '$MACHINE', expected $KIRIN_ARCH" >&2; exit 1 ;;
+    esac
+  elif [ "${KIRIN_ALLOW_MISSING_LOADERS:-}" != "1" ]; then
+    echo "✗ libkirin_usb_update.so is not an ELF file (only the synthetic packaging smoke may use a placeholder)" >&2; exit 1
   fi
 fi
 if [ -n "$CLI_BINARY" ] && [ ! -x "$CLI_BINARY" ]; then echo "✗ CLI binary not executable: $CLI_BINARY" >&2; exit 1; fi

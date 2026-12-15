@@ -6,7 +6,10 @@
     <RootNamespace>Kirin_Tool</RootNamespace>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <Platforms>x64</Platforms>
+    <!-- AnyCPU/x64/arm64: the app is architecture-neutral managed code and the
+         publish RID (linux-x64 / linux-arm64) comes from packaging/arch.sh, so a
+         solution build must not hardcode x64. -->
+    <Platforms>AnyCPU;x64;arm64</Platforms>
     <Product>Kirin Tool for Linux</Product>
     <!-- Version is the single source of truth. Do not pin FileVersion/InformationalVersion:
          they were pinned at 2.4.13 and every later release reported 2.4.13 to users
